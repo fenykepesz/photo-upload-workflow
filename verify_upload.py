@@ -180,7 +180,7 @@ def check_vk(page, row, accounts):
     needle = caption_needle(row)
     if not needle:
         return UNKNOWN, "row has no caption to match on"
-    model = row.get("model_name", "").strip()
+    model = u.credited_model(row.get("model_name", ""))   # "" for Anonymous: no name in the post
 
     # upload.py now records the confirmed post URL — check exactly that post
     known = row.get("url_vk", "").strip()

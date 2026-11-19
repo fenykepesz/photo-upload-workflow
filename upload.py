@@ -924,6 +924,17 @@ def get_effective_title(row):
     return f"{title} ({serial})".strip() if serial else title
 
 
+# A model credited as "Anonymous" gets no "Model:" line anywhere (Erik,
+# 2026-11-19). "Please respect the model." stays — there is still a model.
+ANONYMOUS_MODEL_NAMES = {"anonymous"}
+
+
+def credited_model(name):
+    """Model name to print in a credit line, or "" when it should be omitted."""
+    n = (name or "").strip()
+    return "" if n.lower() in ANONYMOUS_MODEL_NAMES else n
+
+
 def build_description(row, config):
     """Assemble desc_full: model credit + caption + social links."""
     parts = []
@@ -934,14 +945,14 @@ def build_description(row, config):
     studio = row.get("studio_name", "").strip()
     if model or mua or studio:
         credit = ""
-        if model:
-            credit += f"Model: {model}\n"
+        if credited_model(model):
+            credit += f"Model: {credited_model(model)}\n"
         if mua:
             credit += f"MUA: {mua}\n"
         if studio:
             credit += f"Studio: {studio}\n"
         if model:
-            credit += "\nPlease respect the model.\n"
+            credit += ("\n" if credit else "") + "Please respect the model.\n"
         parts.append(credit + "\n")
 
     parts.append(row.get("caption", "").strip())
@@ -987,14 +998,14 @@ def build_description_fb(row):
     studio = row.get("studio_name", "").strip()
     if model or mua or studio:
         credit = ""
-        if model:
-            credit += f"Model: {model}\n"
+        if credited_model(model):
+            credit += f"Model: {credited_model(model)}\n"
         if mua:
             credit += f"MUA: {mua}\n"
         if studio:
             credit += f"Studio: {studio}\n"
         if model:
-            credit += "\nPlease respect the model.\n"
+            credit += ("\n" if credit else "") + "Please respect the model.\n"
         parts.append(credit + "\n")
 
     parts.append(row.get("caption", "").strip())
@@ -2681,8 +2692,8 @@ def upload_to_vk(page, desc_full, image_path, vk_tag_people="", vk_groups="", vk
     if photographer:
         handle = photographer.strip().lstrip("@")
         _grp_parts.append(f"Photographer: @{handle}")
-    if model_name:
-        _grp_parts.append(f"Model: {model_name.strip()}")
+    if credited_model(model_name):
+        _grp_parts.append(f"Model: {credited_model(model_name)}")
     if mua_name:
         _grp_parts.append(f"MUA: {mua_name.strip()}")
     if studio_name:
@@ -3172,6 +3183,7 @@ def build_x_post_text(title, keywords_str, model_name="", x_handle="", film_info
     """Build a tweet from title + hashtags, fitting within 280 characters.
     Title and hashtags are separated by a blank line. Hyphens are stripped from tags.
     Limited to max_tags hashtags."""
+    model_name = credited_model(model_name)
     if model_name and model_name.strip():
         handle_suffix = f" @{x_handle.strip().lstrip('@')}" if x_handle and x_handle.strip() else ""
         credit = f"Model: {model_name.strip()}{handle_suffix}\n"
@@ -3222,6 +3234,7 @@ def build_x_post_text(title, keywords_str, model_name="", x_handle="", film_info
 
 def build_bsky_post_text(title, keywords_str, model_name="", film_info="", caption="", mua_name="", studio_name="", max_tags=5, bsky_handle="", dev_bsky_handle=""):
     """Build a Bluesky post from title + caption + hashtags, fitting within 300 characters."""
+    model_name = credited_model(model_name)
     # Reserve space for handles typed separately by the uploader
     handle_reserve = 0
     for h in [bsky_handle, dev_bsky_handle]:
@@ -3288,6 +3301,7 @@ IG_TAG_LIMIT  = 5
 
 def build_ig_caption(title, keywords_str, model_name="", ig_handle="", film_info="", caption="", mua_name="", studio_name="", max_tags=IG_TAG_LIMIT):
     """Build an Instagram caption: model @handle, title, caption, film info, hashtags (2200 char limit)."""
+    model_name = credited_model(model_name)
     if model_name and model_name.strip():
         handle_suffix = f" @{ig_handle.strip().lstrip('@')}" if ig_handle and ig_handle.strip() else ""
         credit = f"Model: {model_name.strip()}{handle_suffix}\n"
