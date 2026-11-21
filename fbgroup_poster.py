@@ -1,0 +1,643 @@
+#!/usr/bin/env python3
+"""
+FB film group poster: posts ticked film photos to ONE Facebook group
+("חדר חושך", Erik's analog group), at most once every 48h, at a random
+evening time. Added 2026-11-21 (Erik).
+
+Deliberately separate from upload.py — the daily upload run is untouched.
+Only upload.py's helpers are borrowed (browser profile, image cache /
+Sta.sh download, Telegram, CSV row update).
+
+Opt-in per row (queue_manager.html "FB film group" checkbox → fb_group=TRUE).
+A row is posted when ALL of these hold:
+  - fb_group TRUE and url_fb_group empty
+  - status Uploaded or Partial, and its main upload happened before today
+  - film_used TRUE and at least one of camera / lens / film / developer filled
+  - NSFW rows only with a separate safe version (stash_url_safe set and
+    different from stash_url_nsfw) — the safe image is posted, same rule as FB
+Caption = the film lines only (group rule 2: camera, lens, film, developer).
+Group rules (2026-11-21): max 2 posts/day; admins may hold posts for approval
+→ url_fb_group = "PENDING" in that case (counts as posted).
+
+Scheduling (Hermes, like upload_planner.py):
+  - daily job "FB Film Group Planner" runs `plan`: if a row is waiting and
+    the last group post is >= 48h old by the evening, it creates ONE one-off
+    job at a random time in WINDOW (Israel time) and posts a Telegram note.
+  - the one-off runs `run`, which re-checks everything and posts one row.
+Kill switch: create the file FBG_OFF in this folder.
+History: logs/fbgroup.log   State: logs/fbgroup_state.json
+
+Usage:
+  fbgroup_poster.py plan              daily planner (Hermes cron entry point)
+  fbgroup_poster.py run               post one row now if due (one-off job)
+  fbgroup_poster.py status            show state + waiting rows; no browser
+  fbgroup_poster.py test --row ID     fill the group composer, DON'T post, close it
+  fbgroup_poster.py post --row ID     post this row now (manual; ignores the 48h gap)
+"""
+
+import argparse
+import json
+import os
+import random
+import re
+import subprocess
+import sys
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+SCRIPT_DIR = Path(__file__).parent.resolve()
+sys.path.insert(0, str(SCRIPT_DIR))
+import upload as u  # noqa: E402
+
+GROUP_URL = "https://www.facebook.com/groups/1590311844551126"
+GROUP_NAME = "חדר חושך"
+WINDOW = ((17, 0), (21, 0))        # Israel time — away from the 12–15 daily upload
+MIN_GAP_H = 48                     # Erik: every 2 days at most
+MAX_ATTEMPTS = 2                   # per row, then given up (one Telegram note)
+TZ = ZoneInfo("Asia/Jerusalem")
+
+LOCK_FILE = SCRIPT_DIR / ".upload.lock"
+KILL_FILE = SCRIPT_DIR / "FBG_OFF"
+STATE_FILE = SCRIPT_DIR / "logs" / "fbgroup_state.json"
+LOG_FILE = SCRIPT_DIR / "logs" / "fbgroup.log"
+HERMES = "/usr/local/bin/hermes"
+JOB_SCRIPT = "fbgroup_run.sh"      # under ~/.hermes/scripts/
+ONEOFF_NAME = "FB Film Group Post (one-off)"
+
+
+# ── helpers ────────────────────────────────────────────────────
+def log(row_id, result, detail=""):
+    LOG_FILE.parent.mkdir(exist_ok=True)
+    with open(LOG_FILE, "a") as f:
+        f.write(f"{datetime.now():%Y-%m-%d %H:%M:%S} UTC  {row_id:<12} {result:<22} {detail}\n")
+
+
+def notify(msg):
+    """Telegram (Photo Uploads channel, like the upload summaries). Never raises."""
+    try:
+        u._send_telegram_message(msg, parse_mode=None)
+    except Exception:
+        pass
+
+
+def now_utc():
+    return datetime.now(timezone.utc)
+
+
+def fmt_local(dt):
+    return dt.astimezone(TZ).strftime("%H:%M (%a %d %b)")
+
+
+def load_state():
+    try:
+        st = json.loads(STATE_FILE.read_text())
+    except Exception:
+        st = {}
+    st.setdefault("last_post", None)       # ISO UTC
+    st.setdefault("scheduled", None)       # {"job_id", "run_at"} (UTC ISO)
+    st.setdefault("attempts", {})
+    st.setdefault("gave_up", [])
+    st.setdefault("warned", [])            # rows already reported as not eligible
+    return st
+
+
+def save_state(st):
+    STATE_FILE.parent.mkdir(exist_ok=True)
+    STATE_FILE.write_text(json.dumps(st, indent=1))
+
+
+def parse_ts(value):
+    """upload_timestamp is server-local (UTC on the VPS), naive."""
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%d/%m/%Y %H:%M:%S", "%d/%m/%Y %H:%M"):
+        try:
+            return datetime.strptime((value or "").strip(), fmt).replace(tzinfo=timezone.utc)
+        except ValueError:
+            pass
+    return None
+
+
+def is_true(v):
+    return (v or "").strip().upper() == "TRUE"
+
+
+def film_caption(row):
+    """Film lines only — same wording as the other platforms' film info."""
+    parts = []
+    for label, key in (("Camera", "film_camera"), ("Lens", "film_lens"),
+                       ("Film", "film_stock"), ("Developed by", "film_developed_by")):
+        val = (row.get(key) or "").strip()
+        if val:
+            parts.append(f"{label}: {val}")
+    return "\n".join(parts)
+
+
+def row_label(row):
+    t = (row.get("title") or "").strip()
+    return f'{row["upload_id"]} "{t}"' if t else row["upload_id"]
+
+
+def problem(row):
+    """Why a ticked row can't be posted (None = OK). Safety rules live here."""
+    if not is_true(row.get("film_used")):
+        return "Film used is not ticked"
+    if not film_caption(row):
+        return "no film data (camera / lens / film / developer all empty)"
+    if is_true(row.get("da_nsfw_flag")):
+        safe = (row.get("stash_url_safe") or "").strip()
+        if not safe:
+            return "NSFW photo without a safe version (stash_url_safe empty)"
+        if safe == (row.get("stash_url_nsfw") or "").strip():
+            return "safe version is the same link as the NSFW one"
+    return None
+
+
+def ticked(rows):
+    return [r for r in rows if is_true(r.get("fb_group")) and not (r.get("url_fb_group") or "").strip()]
+
+
+def candidates(rows, st):
+    """Ticked rows ready to post, oldest main upload first."""
+    today = now_utc().astimezone(TZ).date()
+    out = []
+    for r in ticked(rows):
+        ts = parse_ts(r.get("upload_timestamp"))
+        if (r.get("status", "").strip() in ("Uploaded", "Partial") and ts
+                and ts.astimezone(TZ).date() < today
+                and r["upload_id"] not in st["gave_up"] and problem(r) is None):
+            out.append((ts, r))
+    return [r for _, r in sorted(out, key=lambda x: x[0])]
+
+
+def warn_ineligible(rows, st):
+    """Tell Erik once about a ticked row that the safety rules block."""
+    for r in ticked(rows):
+        why = problem(r)
+        if why and r["upload_id"] not in st["warned"]:
+            st["warned"].append(r["upload_id"])
+            log(r["upload_id"], "not eligible", why)
+            notify(f"⚠️ FB film group: {row_label(r)} is ticked but won't be posted — {why}. "
+                   f"Fix it in the queue form and it'll be picked up.")
+
+
+def next_allowed(st):
+    if not st["last_post"]:
+        return now_utc()
+    return datetime.fromisoformat(st["last_post"]) + timedelta(hours=MIN_GAP_H)
+
+
+# ── Hermes one-off scheduling ─────────────────────────────────
+def _hermes(*args):
+    return subprocess.run([HERMES, "cron", *args], capture_output=True, text=True, timeout=60)
+
+
+def _job_pending(job_id):
+    try:
+        out = _hermes("list").stdout
+    except Exception:
+        return False
+    i = out.find(job_id)
+    return i >= 0 and "[active]" in out[i:i + 40]
+
+
+def pending_job(st):
+    cur = st.get("scheduled") or {}
+    if cur.get("job_id") and datetime.fromisoformat(cur["run_at"]) > now_utc() and _job_pending(cur["job_id"]):
+        return cur
+    return None
+
+
+def schedule_at(st, when):
+    """Create ONE one-off `run` at ~when (UTC aware). Returns run time or None."""
+    cur = pending_job(st)
+    if cur:
+        try:
+            _hermes("remove", cur["job_id"])
+        except Exception:
+            pass
+    minutes = max(2, int((when - now_utc()).total_seconds() // 60) + 1)
+    try:
+        res = _hermes("create", f"in {minutes}m", "--name", ONEOFF_NAME, "--script", JOB_SCRIPT,
+                      "--no-agent", "--deliver", "local", "--failure-deliver", "telegram:718581332")
+        m = re.search(r"\b([0-9a-f]{12})\b", res.stdout + res.stderr)
+        if res.returncode != 0 or not m:
+            raise RuntimeError((res.stdout + res.stderr).strip()[-200:])
+        run_at = now_utc() + timedelta(minutes=minutes)
+        st["scheduled"] = {"job_id": m.group(1), "run_at": run_at.isoformat(timespec="seconds")}
+        log("-", "scheduled", f"run at {run_at:%Y-%m-%d %H:%M} UTC (job {m.group(1)})")
+        return run_at
+    except Exception as e:
+        st["scheduled"] = None
+        log("-", "schedule FAILED", str(e)[:200])
+        return None
+
+
+def window_today():
+    d = now_utc().astimezone(TZ).date()
+    (h1, m1), (h2, m2) = WINDOW
+    start = datetime(d.year, d.month, d.day, h1, m1, tzinfo=TZ)
+    end = datetime(d.year, d.month, d.day, h2, m2, tzinfo=TZ)
+    return start, end
+
+
+# ── browser ────────────────────────────────────────────────────
+def lock_busy():
+    if not LOCK_FILE.exists():
+        return False
+    try:
+        pid = int(LOCK_FILE.read_text().strip())
+        os.kill(pid, 0)
+        return True
+    except (ValueError, ProcessLookupError):
+        return False
+    except PermissionError:
+        return True
+
+
+def open_browser(pw):
+    proxy = os.environ.get("SOCKS5_PROXY", "").strip()
+    ctx = pw.chromium.launch_persistent_context(
+        user_data_dir=str(u.BROWSER_PROFILE), headless=False, executable_path=u.find_chrome(),
+        args=["--disable-blink-features=AutomationControlled", "--no-first-run", "--no-default-browser-check"],
+        viewport={"width": 1280, "height": 900}, slow_mo=100, timezone_id="Asia/Jerusalem", locale="en-IL",
+        **({"proxy": {"server": proxy}} if proxy else {}))
+    page = ctx.new_page()
+    page.add_init_script("Object.defineProperty(navigator, 'webdriver', {get: () => undefined})")
+    u.apply_stealth(page)
+    return ctx, page
+
+
+def get_image(page, row):
+    """Cached file from the main upload, else download from Sta.sh. Safe version for NSFW rows."""
+    if is_true(row.get("da_nsfw_flag")):
+        return u.download_stash_image(page, row["stash_url_safe"].strip(), row["upload_id"] + "_safe")
+    return u.download_stash_image(page, row["stash_url_nsfw"].strip(), row["upload_id"])
+
+
+def shot(page, tag):
+    try:
+        d = SCRIPT_DIR / "logs"
+        d.mkdir(exist_ok=True)
+        p = d / f"fbg_{tag}_{datetime.now():%Y%m%d_%H%M%S}.png"
+        page.screenshot(path=str(p))
+        return p
+    except Exception:
+        return None
+
+
+DIALOG = '[role="dialog"]:has([contenteditable="true"][role="textbox"])'
+
+PHOTO_ATTACHED_JS = """(dlg) => {
+    const rm = dlg.querySelector('[aria-label="Remove photo"], [aria-label="Remove photo or video"], [aria-label="Remove"]');
+    if (rm) { const r = rm.getBoundingClientRect(); if (r.width > 0 && r.height > 0) return true; }
+    for (const img of dlg.querySelectorAll('img')) {
+        const r = img.getBoundingClientRect();
+        if (r.width >= 80 && r.height >= 80 && (img.src.startsWith('blob:') || img.src.startsWith('data:'))) return true;
+    }
+    return false;
+}"""
+
+# Click a button inside the composer dialog by aria-label / text, clearing overlays first
+CLICK_IN_DIALOG_JS = """(label) => {
+    const cap = document.querySelector('[data-fbg-caption="true"]');
+    const root = cap ? cap.closest('[role="dialog"]') : null;
+    if (!root) return {found: false, reason: 'no composer dialog'};
+    let c = Array.from(root.querySelectorAll('[aria-label="' + label + '"]'));
+    if (!c.length) c = Array.from(root.querySelectorAll('button,[role="button"]')).filter(e => e.textContent.trim() === label);
+    const t = c.find(b => { const r = b.getBoundingClientRect(); return r.width > 0 && r.height > 0 && b.getAttribute('aria-disabled') !== 'true'; });
+    if (!t) return {found: false, reason: c.length ? label + ' disabled' : 'no ' + label + ' button'};
+    const r = t.getBoundingClientRect(), cx = r.left + r.width / 2, cy = r.top + r.height / 2;
+    for (const el of document.elementsFromPoint(cx, cy)) { if (el === t || t.contains(el) || el.contains(t)) break; el.style.pointerEvents = 'none'; }
+    return {found: true, x: cx, y: cy};
+}"""
+
+
+def dismiss_typeahead(page):
+    """FB suggests a page when the caption ends in a page name (e.g. "Panda Labs")."""
+    pos = page.evaluate("""() => {
+        const cap = document.querySelector('[data-fbg-caption="true"]');
+        const root = cap ? cap.closest('[role="dialog"]') : document;
+        const b = Array.from(root.querySelectorAll('button,[role="button"]')).find(e => {
+            const l = e.getAttribute('aria-label') || e.textContent.trim(); const r = e.getBoundingClientRect();
+            return l === 'Exit typeahead' && r.width > 0 && r.height > 0; });
+        if (!b) return null; const r = b.getBoundingClientRect(); return {x: r.left + r.width / 2, y: r.top + r.height / 2};
+    }""")
+    if pos:
+        page.mouse.click(pos["x"], pos["y"])
+        page.wait_for_timeout(800)
+
+
+def close_composer(page):
+    """Close without posting: Close button / Escape, then confirm any Discard / Leave prompt."""
+    for _ in range(3):
+        if page.locator(DIALOG).count() == 0:
+            return True
+        try:
+            btn = page.locator('[aria-label="Close composer dialog"]').last
+            if btn.count():
+                btn.click(timeout=3000)
+            else:
+                page.keyboard.press("Escape")
+        except Exception:
+            page.keyboard.press("Escape")
+        page.wait_for_timeout(1500)
+        for label in ("Discard", "Leave", "Discard post", "Leave Page"):
+            b = page.locator(f'[role="dialog"] [role="button"]:has-text("{label}"), '
+                             f'[role="dialog"] button:has-text("{label}")').last
+            try:
+                if b.count() and b.is_visible():
+                    b.click(timeout=3000)
+                    page.wait_for_timeout(1500)
+                    break
+            except Exception:
+                pass
+    return page.locator(DIALOG).count() == 0
+
+
+PENDING_WORDS = ("pending", "admin approval", "submitted for review", "awaiting approval",
+                 "waiting for approval", "will be reviewed")
+
+
+def find_post_url(page, caption):
+    """Best effort: the newest post in the group showing our caption's first line."""
+    first = caption.splitlines()[0][:40]
+    try:
+        page.goto(GROUP_URL + "/?sorting_setting=CHRONOLOGICAL", wait_until="domcontentloaded", timeout=45000)
+        page.wait_for_timeout(6000)
+        return page.evaluate(r"""(first) => {
+            for (const a of document.querySelectorAll('[role="article"], [aria-posinset]')) {
+                if (!(a.innerText || '').includes(first)) continue;
+                for (const l of a.querySelectorAll('a[href]')) {
+                    const m = l.href.match(/\/groups\/[^/]+\/(posts|permalink)\/\d+/);
+                    if (m) return l.href.split('?')[0];
+                }
+            }
+            return '';
+        }""", first) or ""
+    except Exception:
+        return ""
+
+
+def post_to_group(page, caption, image_path, no_submit=False):
+    """Returns {"success", "url", "error"}; url = post link, "PENDING", "POSTED" or "NO_SUBMIT"."""
+    if not image_path or not Path(image_path).exists():
+        return {"success": False, "url": "", "error": "No image file available"}
+    if not u.goto_with_retries(page, GROUP_URL, tries=3, timeout=45000, pause_ms=3000):
+        return {"success": False, "url": "", "error": "Could not load the group page"}
+    page.wait_for_timeout(4000)
+    if "/login" in page.url:
+        return {"success": False, "url": "", "error": "Not logged into Facebook"}
+
+    try:
+        page.locator('[role="button"]:has-text("Write something")').first.click(timeout=10000)
+    except Exception as e:
+        shot(page, "no_composer")
+        return {"success": False, "url": "", "error": f"Could not open the group composer: {str(e)[:120]}"}
+    dlg = page.locator(DIALOG).last
+    try:
+        dlg.wait_for(state="visible", timeout=15000)
+    except Exception:
+        shot(page, "no_dialog")
+        return {"success": False, "url": "", "error": "Composer dialog did not open"}
+
+    # Photo first — FB resets the text when a photo is added
+    try:
+        inp = dlg.locator('input[type="file"][accept*="image"]')
+        inp.first.wait_for(state="attached", timeout=15000)
+        inp.first.set_input_files(str(image_path))
+    except Exception as e:
+        close_composer(page)
+        return {"success": False, "url": "", "error": f"Could not attach the photo: {str(e)[:120]}"}
+    attached = False
+    for _ in range(30):
+        page.wait_for_timeout(1000)
+        try:
+            if page.locator(DIALOG).last.evaluate(PHOTO_ATTACHED_JS):
+                attached = True
+                break
+        except Exception:
+            pass
+    if not attached:
+        shot(page, "no_photo")
+        close_composer(page)
+        return {"success": False, "url": "", "error": "Photo preview never appeared (would post text-only)"}
+    page.wait_for_timeout(5000)       # let the upload finish
+
+    # Caption into the dialog's textbox
+    ok = page.locator(DIALOG).last.evaluate("""(dlg) => {
+        let best = null, top = Infinity;
+        for (const el of dlg.querySelectorAll('[contenteditable="true"][role="textbox"]')) {
+            const r = el.getBoundingClientRect();
+            if (r.width > 0 && r.height > 0 && r.top < top) { top = r.top; best = el; }
+        }
+        if (best) best.setAttribute('data-fbg-caption', 'true');
+        return !!best;
+    }""")
+    if not ok:
+        shot(page, "no_textbox")
+        close_composer(page)
+        return {"success": False, "url": "", "error": "No caption box in the composer"}
+    box = page.locator('[data-fbg-caption="true"]')
+    box.fill(caption + "   ", timeout=8000)      # trailing spaces: no page autocomplete
+    page.wait_for_timeout(1000)
+    dismiss_typeahead(page)
+    written = (box.inner_text() or "").strip()
+    if caption.splitlines()[0] not in written:
+        shot(page, "caption_missing")
+        close_composer(page)
+        return {"success": False, "url": "", "error": f"Caption didn't stick (box shows {written[:60]!r})"}
+    pre = shot(page, "prepost")
+
+    if no_submit:
+        closed = close_composer(page)
+        return {"success": True, "url": "NO_SUBMIT",
+                "error": "" if closed else "filled OK but the composer didn't close cleanly",
+                "screenshot": str(pre or "")}
+
+    info = page.evaluate(CLICK_IN_DIALOG_JS, "Post")
+    if not info.get("found"):
+        shot(page, "no_post_button")
+        close_composer(page)
+        return {"success": False, "url": "", "error": f"Post button: {info.get('reason')}"}
+    page.wait_for_timeout(400)
+    page.mouse.click(info["x"], info["y"])
+
+    gone = False
+    body = ""
+    for _ in range(60):
+        page.wait_for_timeout(1000)
+        try:
+            body = page.inner_text("body", timeout=3000).lower()
+        except Exception:
+            body = ""
+        if page.locator('[data-fbg-caption="true"]').count() == 0:
+            gone = True
+            break
+    if not gone:
+        shot(page, "stuck_after_post")
+        return {"success": False, "url": "", "error": "Composer still open 60s after clicking Post — check the group"}
+    page.wait_for_timeout(3000)
+    try:
+        body += " " + page.inner_text("body", timeout=3000).lower()
+    except Exception:
+        pass
+    shot(page, "posted")
+    if any(w in body for w in PENDING_WORDS):
+        return {"success": True, "url": "PENDING", "error": ""}
+    return {"success": True, "url": find_post_url(page, caption) or "POSTED", "error": ""}
+
+
+def do_post(row, no_submit=False):
+    """Hold the upload lock, open the browser, post one row. Returns the result dict."""
+    from playwright.sync_api import sync_playwright
+    LOCK_FILE.write_text(str(os.getpid()))
+    try:
+        with sync_playwright() as pw:
+            ctx, page = open_browser(pw)
+            try:
+                img = get_image(page, row)
+                return post_to_group(page, film_caption(row), img, no_submit=no_submit)
+            finally:
+                u.close_context_gracefully(ctx)
+    except Exception as e:
+        return {"success": False, "url": "", "error": f"crash: {str(e)[:200]}"}
+    finally:
+        try:
+            if LOCK_FILE.read_text().strip() == str(os.getpid()):
+                LOCK_FILE.unlink()
+        except Exception:
+            pass
+
+
+def record(st, row, res, manual=False):
+    uid = row["upload_id"]
+    if res["success"]:
+        u.save_row_update(u.DEFAULT_CSV, uid, {"url_fb_group": res["url"]})
+        st["last_post"] = now_utc().isoformat(timespec="seconds")
+        st["attempts"].pop(uid, None)
+        log(uid, "posted", res["url"])
+        what = {"PENDING": "posted — waiting for admin approval",
+                "POSTED": "posted (couldn't read the post link)"}.get(res["url"], "posted")
+        lines = [f"✅ FB film group ({GROUP_NAME}): {row_label(row)} {what}."]
+        if res["url"].startswith("http"):
+            lines.append(res["url"])
+        waiting = [r for r in candidates(u.load_queue(u.DEFAULT_CSV), st) if r["upload_id"] != uid]
+        if waiting:
+            lines.append(f"{len(waiting)} more waiting — next one in {MIN_GAP_H}h or later.")
+        notify("\n".join(lines))
+    else:
+        n = st["attempts"].get(uid, 0) + 1
+        st["attempts"][uid] = n
+        log(uid, "FAILED", f"{n}/{MAX_ATTEMPTS} {res['error']}")
+        msg = f"❌ FB film group: {row_label(row)} failed — {res['error']}"
+        if not manual and n >= MAX_ATTEMPTS:
+            st["gave_up"].append(uid)
+            msg += f"\nGave up after {n} tries; untick/re-tick won't help — ask Claude to look (logs/fbgroup.log)."
+        elif not manual:
+            msg += "\nWill try again at the next evening slot."
+        notify(msg)
+
+
+# ── commands ───────────────────────────────────────────────────
+def cmd_plan(st):
+    if KILL_FILE.exists():
+        log("-", "off", "FBG_OFF present — not planning")
+        return
+    rows = u.load_queue(u.DEFAULT_CSV)
+    warn_ineligible(rows, st)
+    todo = candidates(rows, st)
+    if not todo or pending_job(st):
+        return
+    start, end = window_today()
+    earliest = max(start, next_allowed(st), now_utc() + timedelta(minutes=5))
+    if earliest >= end:
+        log(todo[0]["upload_id"], "waiting", f"48h gap — next allowed {fmt_local(next_allowed(st))}")
+        return
+    when = earliest + timedelta(seconds=random.randint(0, int((end - earliest).total_seconds())))
+    at = schedule_at(st, when)
+    if at:
+        notify(f"📅 FB film group: {row_label(todo[0])} will be posted to {GROUP_NAME} at {fmt_local(at)}."
+               + (f" ({len(todo) - 1} more waiting.)" if len(todo) > 1 else ""))
+
+
+def cmd_run(st):
+    st["scheduled"] = None
+    if KILL_FILE.exists():
+        log("-", "off", "FBG_OFF present — not posting")
+        return
+    todo = candidates(u.load_queue(u.DEFAULT_CSV), st)
+    if not todo:
+        return
+    if next_allowed(st) > now_utc() + timedelta(minutes=10):
+        log(todo[0]["upload_id"], "too soon", f"next allowed {fmt_local(next_allowed(st))}")
+        return
+    row = todo[0]
+    if lock_busy():
+        _, end = window_today()
+        retry = now_utc() + timedelta(minutes=15)
+        if retry < end + timedelta(minutes=30):
+            log(row["upload_id"], "waiting", "browser busy (another upload) — retry in 15 min")
+            schedule_at(st, retry)
+        else:
+            log(row["upload_id"], "waiting", "browser busy past the window — tomorrow's planner retries")
+        return
+    log(row["upload_id"], "starting", f"{len(todo)} waiting")
+    record(st, row, do_post(row))
+
+
+def cmd_status(st):
+    rows = u.load_queue(u.DEFAULT_CSV)
+    print(f"Off switch: {'ON (FBG_OFF)' if KILL_FILE.exists() else 'off'}")
+    print(f"Last post:  {fmt_local(datetime.fromisoformat(st['last_post'])) if st['last_post'] else 'never'}")
+    print(f"Next allowed: {fmt_local(next_allowed(st))}")
+    job = pending_job(st)
+    print(f"Scheduled:  {fmt_local(datetime.fromisoformat(job['run_at'])) + ' job ' + job['job_id'] if job else 'none'}")
+    for r in ticked(rows):
+        why = problem(r)
+        state = ("READY" if r in candidates(rows, st) else
+                 f"BLOCKED: {why}" if why else
+                 "gave up" if r["upload_id"] in st["gave_up"] else "waiting for its main upload")
+        print(f"  {r['upload_id']}  {state}  | {film_caption(r).replace(chr(10), ' / ')}")
+    if not ticked(rows):
+        print("  (no rows ticked for the group)")
+
+
+def find_row(uid):
+    r = next((x for x in u.load_queue(u.DEFAULT_CSV) if x["upload_id"] == uid), None)
+    if not r:
+        sys.exit(f"{uid}: no such row")
+    why = problem(r)
+    if why:
+        sys.exit(f"{uid}: refusing — {why}")
+    return r
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Post ticked film photos to the FB film group")
+    ap.add_argument("cmd", choices=["plan", "run", "status", "test", "post"])
+    ap.add_argument("--row", default="")
+    a = ap.parse_args()
+    st = load_state()
+    try:
+        if a.cmd == "plan":
+            cmd_plan(st)
+        elif a.cmd == "run":
+            cmd_run(st)
+        elif a.cmd == "status":
+            cmd_status(st)
+        elif a.cmd in ("test", "post"):
+            if not a.row:
+                sys.exit("--row is required")
+            row = find_row(a.row)
+            if lock_busy():
+                sys.exit("browser busy (another upload running) — try later")
+            res = do_post(row, no_submit=(a.cmd == "test"))
+            print(json.dumps(res, ensure_ascii=False, indent=1))
+            if a.cmd == "post":
+                record(st, row, res, manual=True)
+    finally:
+        save_state(st)
+
+
+if __name__ == "__main__":
+    main()

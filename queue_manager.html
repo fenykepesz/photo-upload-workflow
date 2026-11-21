@@ -1323,6 +1323,10 @@
             <div class="dp-label">YouPic URL</div>
             <div class="dp-value"><a class="dp-link" id="dp-youpic" href="#" target="_blank">View on YouPic ↗</a></div>
           </div>
+          <div class="dp-field" id="dp-fbgroupwrap" style="display:none">
+            <div class="dp-label">FB film group</div>
+            <div class="dp-value"><a class="dp-link" id="dp-fbgroup" href="#" target="_blank">View in group ↗</a></div>
+          </div>
           <div class="dp-field" id="dp-vkwrap" style="display:none">
             <div class="dp-label">VK URL</div>
             <div class="dp-value"><a class="dp-link" id="dp-vk" href="#" target="_blank">View on VK ↗</a></div>
@@ -1530,6 +1534,10 @@
             <label>Dev Contact <span style="color:var(--muted);font-weight:400;font-size:11px">— for platform tagging</span></label>
             <input type="text" id="m-film-dev-contact" placeholder="e.g. Tammy Miller" list="film-dev-contact-list" autocomplete="off" onchange="applyLabLookup(this.value)">
             <datalist id="film-dev-contact-list"></datalist>
+          </div>
+          <div class="fg form-full" id="film-fbgroup-row" style="display:none">
+            <div class="chk-row"><input type="checkbox" id="m-fb-group" style="width:auto"><span>Post to FB film group (חדר חושך)</span></div>
+            <div style="color:var(--muted);font-size:11px;margin-top:2px">Film data only &middot; evening, at most once per 2 days, after the main upload &middot; NSFW only with a Safe URL (the safe image is posted)</div>
           </div>
           <div class="fg form-full">
             <label>Mature Content</label>
@@ -1992,7 +2000,8 @@
       'url_ig',
       'film_used', 'film_camera', 'film_lens', 'film_stock', 'film_developed_by', 'film_dev_contact',
       'serial_title',
-      'url_youpic'];
+      'url_youpic',
+      'fb_group', 'url_fb_group'];
 
     // ── CSV ────────────────────────────────────────────────────────────────────────
     function parseCSV(txt) {
@@ -2255,6 +2264,7 @@
       document.getElementById('film-stock-row').style.display = on ? '' : 'none';
       document.getElementById('film-developed-by-row').style.display = on ? '' : 'none';
       document.getElementById('film-dev-contact-row').style.display = on ? '' : 'none';
+      document.getElementById('film-fbgroup-row').style.display = on ? '' : 'none';
       if (on) {
         // Default "Developed by" to Panda Labs if empty
         const devEl = document.getElementById('m-film-developed-by');
@@ -2408,6 +2418,15 @@
       showPlatUrl('dp-bskywrap', 'dp-bsky', r.url_bsky, 'View on Bluesky', 'BSKY');
       showPlatUrl('dp-igwrap', 'dp-ig', r.url_ig, 'View on Instagram', 'IG');
       showPlatUrl('dp-fbwrap', 'dp-fb', r.url_fb, 'View on Facebook', 'FB');
+      {
+        const w = document.getElementById('dp-fbgroupwrap'), l = document.getElementById('dp-fbgroup');
+        const v = (r.url_fb_group || '').trim();
+        if (v && isUrl(v)) { w.style.display = ''; l.href = v; l.textContent = 'View in group ↗'; }
+        else if (v) { w.style.display = ''; l.removeAttribute('href');
+          l.textContent = v === 'PENDING' ? '⏳ Posted — waiting for admin approval' : '✓ Posted (no link)'; }
+        else if (r.fb_group === 'TRUE') { w.style.display = ''; l.removeAttribute('href'); l.textContent = '… Waiting for its evening slot'; }
+        else { w.style.display = 'none'; }
+      }
 
       const errs = document.getElementById('dp-errsec');
       errs.style.display = r.error_log ? '' : 'none';
@@ -2587,6 +2606,7 @@
       document.getElementById('m-time').value = '10:00';
       document.getElementById('m-nsfw-flag').checked = false;
       document.getElementById('m-film-used').checked = false;
+      document.getElementById('m-fb-group').checked = false;
       document.getElementById('m-film-camera').value = '';
       document.getElementById('m-film-lens').value = '';
       document.getElementById('m-film-stock').value = '';
@@ -2648,6 +2668,7 @@
       document.getElementById('m-keywords').value = r.keywords || '';
       document.getElementById('m-nsfw-flag').checked = r.da_nsfw_flag === 'TRUE';
       document.getElementById('m-film-used').checked = r.film_used === 'TRUE';
+      document.getElementById('m-fb-group').checked = r.fb_group === 'TRUE';
       document.getElementById('m-film-camera').value = r.film_camera || '';
       document.getElementById('m-film-lens').value = r.film_lens || '';
       document.getElementById('m-film-stock').value = r.film_stock || '';
@@ -2750,6 +2771,10 @@
         if (!document.getElementById('m-film-stock').value.trim()) { toast('Film Stock is required when Film Used is checked', 'error'); return; }
       }
       // film_developed_by is optional, no validation needed
+      if (document.getElementById('m-film-used').checked && document.getElementById('m-fb-group').checked
+          && document.getElementById('m-nsfw-flag').checked && !safe) {
+        toast('FB film group: an NSFW photo needs a Safe URL (the safe image is what gets posted)', 'error'); return;
+      }
 
       // Apply lookups now in case onchange never fired (e.g. user scrolled without tabbing away)
       applyModelLookup(document.getElementById('m-model-name').value.trim());
@@ -2790,6 +2815,8 @@
         film_stock: document.getElementById('m-film-stock').value.trim(),
         film_developed_by: document.getElementById('m-film-developed-by').value.trim(),
         film_dev_contact: document.getElementById('m-film-dev-contact').value.trim(),
+        fb_group: (document.getElementById('m-film-used').checked && document.getElementById('m-fb-group').checked) ? 'TRUE' : 'FALSE',
+        url_fb_group: existing?.url_fb_group || '',
         serial_title: document.getElementById('m-serial-title').value.trim(),
         da_gallery: Array.from(document.querySelectorAll('#m-da-gallery-list input:checked')).map(c => c.value).join(',') || 'Featured',
         da_groups: Array.from(document.querySelectorAll('#m-da-groups-list input:checked')).map(c => {
