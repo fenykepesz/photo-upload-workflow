@@ -358,24 +358,72 @@ PENDING_WORDS = ("pending", "admin approval", "submitted for review", "awaiting 
                  "waiting for approval", "will be reviewed")
 
 
-def find_post_url(page, caption):
-    """Best effort: the newest post in the group showing our caption's first line."""
+def dismiss_popups(page):
+    """Close whatever overlays the group page (2026-11-25: a dimmed modal with a
+    "Close" button blocked the "Write something" click for 10s → failed run).
+    Escape first, then any visible Close button inside a dialog that isn't our composer."""
+    for _ in range(3):
+        page.keyboard.press("Escape")
+        page.wait_for_timeout(800)
+        pos = page.evaluate("""() => {
+            for (const d of document.querySelectorAll('[role="dialog"]')) {
+                if (d.querySelector('[data-fbg-caption="true"]')) continue;
+                const r0 = d.getBoundingClientRect();
+                if (r0.width === 0 || r0.height === 0) continue;
+                for (const b of d.querySelectorAll('[aria-label="Close"], [aria-label="Not now"], [role="button"], button')) {
+                    const l = (b.getAttribute('aria-label') || b.textContent || '').trim();
+                    if (!['Close', 'Not now', 'Not Now', 'OK', 'Got it'].includes(l)) continue;
+                    const r = b.getBoundingClientRect();
+                    if (r.width > 0 && r.height > 0) return {x: r.left + r.width / 2, y: r.top + r.height / 2, l};
+                }
+            }
+            return null;
+        }""")
+        if not pos:
+            return
+        print(f"    Closing popup ({pos['l']})")
+        page.mouse.click(pos["x"], pos["y"])
+        page.wait_for_timeout(1200)
+
+
+POST_ID_RE = re.compile(r"/groups/[^/\"\\]+/(?:posts|permalink)/(\d{6,})")
+
+
+def find_post_url(page, caption, net_hits=()):
+    """The new post's link. 1) from Facebook's own reply to the Post click,
+    2) the group feed: the newest post with our caption — its timestamp link only
+    gets a real href on hover (both 2026-11-26/29 posts came back "POSTED")."""
+    for txt in net_hits:
+        m = POST_ID_RE.search(txt)
+        if m:
+            return f"{GROUP_URL}/posts/{m.group(1)}/"
     first = caption.splitlines()[0][:40]
     try:
         page.goto(GROUP_URL + "/?sorting_setting=CHRONOLOGICAL", wait_until="domcontentloaded", timeout=45000)
         page.wait_for_timeout(6000)
-        return page.evaluate(r"""(first) => {
-            for (const a of document.querySelectorAll('[role="article"], [aria-posinset]')) {
-                if (!(a.innerText || '').includes(first)) continue;
-                for (const l of a.querySelectorAll('a[href]')) {
-                    const m = l.href.match(/\/groups\/[^/]+\/(posts|permalink)\/\d+/);
-                    if (m) return l.href.split('?')[0];
-                }
-            }
-            return '';
-        }""", first) or ""
+        dismiss_popups(page)
+        art = page.locator('[role="article"], [aria-posinset]').filter(has_text=first).first
+        if not art.count():
+            return ""
+        for link in art.locator('a[role="link"], a[href]').all()[:25]:
+            try:
+                t = (link.inner_text(timeout=1000) or "").strip()
+            except Exception:
+                continue
+            if t and len(t) <= 12 and re.fullmatch(r"(Just now|\d+\s?(s|m|min|mins|h|hr)?)", t, re.I):
+                link.hover(timeout=3000)
+                page.wait_for_timeout(1200)
+                m = POST_ID_RE.search(link.get_attribute("href") or "")
+                if m:
+                    return f"{GROUP_URL}/posts/{m.group(1)}/"
+        hrefs = art.evaluate("a => Array.from(a.querySelectorAll('a[href]')).map(l => l.href)")
+        for h in hrefs:
+            m = POST_ID_RE.search(h)
+            if m:
+                return f"{GROUP_URL}/posts/{m.group(1)}/"
     except Exception:
-        return ""
+        pass
+    return ""
 
 
 def post_to_group(page, caption, image_path, no_submit=False):
@@ -388,8 +436,14 @@ def post_to_group(page, caption, image_path, no_submit=False):
     if "/login" in page.url:
         return {"success": False, "url": "", "error": "Not logged into Facebook"}
 
+    trigger = page.locator('[role="button"]:has-text("Write something")').first
     try:
-        page.locator('[role="button"]:has-text("Write something")').first.click(timeout=10000)
+        dismiss_popups(page)
+        try:
+            trigger.click(timeout=10000)
+        except Exception:
+            dismiss_popups(page)          # a popup may appear late — clear it and try once more
+            trigger.click(timeout=10000)
     except Exception as e:
         shot(page, "no_composer")
         return {"success": False, "url": "", "error": f"Could not open the group composer: {str(e)[:120]}"}
@@ -459,6 +513,15 @@ def post_to_group(page, caption, image_path, no_submit=False):
         shot(page, "no_post_button")
         close_composer(page)
         return {"success": False, "url": "", "error": f"Post button: {info.get('reason')}"}
+    # Listen to Facebook's replies while posting: the create-post reply names the new post id
+    # (only collect here — reading a body inside a sync-API event callback can stall)
+    net_resps = []
+
+    def on_response(resp):
+        if "graphql" in resp.url:
+            net_resps.append(resp)
+
+    page.on("response", on_response)
     page.wait_for_timeout(400)
     page.mouse.click(info["x"], info["y"])
 
@@ -482,9 +545,22 @@ def post_to_group(page, caption, image_path, no_submit=False):
     except Exception:
         pass
     shot(page, "posted")
+    try:
+        page.remove_listener("response", on_response)
+    except Exception:
+        pass
+    net_hits = []
+    for resp in net_resps[:80]:
+        try:
+            if resp.request.method == "POST":
+                txt = resp.text().replace("\\/", "/")
+                if POST_ID_RE.search(txt):
+                    net_hits.append(txt)
+        except Exception:
+            pass
     if any(w in body for w in PENDING_WORDS):
         return {"success": True, "url": "PENDING", "error": ""}
-    return {"success": True, "url": find_post_url(page, caption) or "POSTED", "error": ""}
+    return {"success": True, "url": find_post_url(page, caption, net_hits) or "POSTED", "error": ""}
 
 
 def do_post(row, no_submit=False):
