@@ -1294,6 +1294,12 @@ _P500_UNBLOCK_JS = r"""([x, y]) => {
 }"""
 
 
+# The upload dialog's "Submit N photo(s)" / "Upload N photo(s)" buttons.
+# 2026-12-02 (PH-2026-266): 500px dropped the "(s)" — the button now reads
+# "Submit 1 photo", so the old has_text="photo(" filter matched nothing.
+P500_N_PHOTOS_RE = re.compile(r"\d+\s+photo", re.I)
+
+
 def p500_unblock(page, locator):
     """If something covers `locator` (e.g. a 500px advert), close it. Never raises."""
     try:
@@ -1435,7 +1441,7 @@ def upload_to_500px(page, row, desc_full, tags, image_path, no_submit=False):
     # that click. The old flow went straight from file-select to inline
     # metadata fields in the same modal — this extra step didn't exist.
     print("  Confirming upload...")
-    submit_btn = page.locator('button').filter(has_text="photo(").first
+    submit_btn = page.locator('button').filter(has_text=P500_N_PHOTOS_RE).first
     p500_unblock(page, submit_btn)
     try:
         submit_btn.click(timeout=10000)
@@ -1630,8 +1636,8 @@ def upload_to_500px(page, row, desc_full, tags, image_path, no_submit=False):
     print("  Publishing...")
     publish_clicked = False
     try:
-        p500_unblock(page, page.locator('button').filter(has_text="photo(").first)
-        page.locator('button').filter(has_text="photo(").first.click(timeout=5000)
+        p500_unblock(page, page.locator('button').filter(has_text=P500_N_PHOTOS_RE).first)
+        page.locator('button').filter(has_text=P500_N_PHOTOS_RE).first.click(timeout=5000)
         publish_clicked = True
     except Exception:
         for label in ("Publish", "Submit", "Save", "Post", "Done"):
