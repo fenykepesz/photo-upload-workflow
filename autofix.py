@@ -592,6 +592,18 @@ def finish_diagnosis(inc, repo):
     except Exception:
         res = {"cause": "the diagnosis session didn't write a result", "fix_ready": False,
                "confidence": "low", "summary": "", "notes": f"session rc={inc.get('session_rc')}"}
+        # 2026-11-24..12-01: the VPS Claude login had expired, every diagnosis died
+        # in 0.3s and Erik only saw "No code fix proposed" for a week. Say so plainly.
+        try:
+            why = str(json.loads((d / "session.json").read_text()).get("result", ""))
+        except Exception:
+            why = ""
+        if re.search(r"authenticat|oauth|log ?in|401|credential", why, re.I):
+            res["cause"] = "the doctor couldn't run: Claude Code on the VPS is logged out"
+            res["notes"] = (f"🔑 {why[:150]}\nTo fix: on the VPS run `claude` and /login (or ask Claude on the PC). "
+                            f"Until then no failure can be diagnosed. Afterwards this one can be re-checked with "
+                            f"`python autofix.py diagnose {inc['id']}`.")
+            res["login_expired"] = True
     inc["result"] = res
     try:
         sess = json.loads((d / "session.json").read_text())

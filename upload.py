@@ -3603,7 +3603,14 @@ def upload_to_x(page, post_text, image_path, no_submit=False):
     # Use simulated paste (ClipboardEvent) instead of execCommand('insertText')
     # because DraftJS duplicates text when insertText contains newlines.
     print("  Writing post text...")
+    # 2026-11-24..30: X's compose box wasn't found on 7 runs in a row (the page
+    # was slow / different) and the photo went out with NO text, reported as
+    # success. Now: up to 3 tries to find the box, and a hard check before Post.
     try:
+      for _x_try in range(3):
+        if _x_try:
+            print(f"    Compose box not found — waiting and retrying ({_x_try + 1}/3)")
+            page.wait_for_timeout(4000 * _x_try)
         caption_ok = page.evaluate("""(text) => {
             const vh = window.innerHeight;
             const candidates = document.querySelectorAll(
@@ -3638,7 +3645,9 @@ def upload_to_x(page, post_text, image_path, no_submit=False):
             return {found: false};
         }""", post_text)
         print(f"    Compose area: {caption_ok}")
-        if not caption_ok.get("found"):
+        if caption_ok.get("found"):
+            break
+      if not caption_ok.get("found"):
             # Fallback: click placeholder text
             placeholder = page.locator('text="What\'s happening?"').first
             placeholder.click(timeout=3000)
@@ -3681,6 +3690,25 @@ def upload_to_x(page, post_text, image_path, no_submit=False):
     # Wait for photo to process
     print("  Waiting for photo to process...")
     page.wait_for_timeout(WAIT_TIMES["x"])
+
+    # Never post the photo without its text (see the 2026-11 note above)
+    _x_first = next((l.strip() for l in post_text.splitlines() if l.strip()), "")[:25]
+    try:
+        _x_box = page.evaluate("""() => Array.from(document.querySelectorAll(
+            '[data-testid^="tweetTextarea"], [contenteditable="true"]'))
+            .map(e => e.innerText || '').join(' ')""")
+    except Exception:
+        _x_box = ""
+    if _x_first and _x_first not in (_x_box or ""):
+        try:
+            _d = Path(__file__).parent / "logs"
+            _d.mkdir(exist_ok=True)
+            page.screenshot(path=str(_d / f"x_notext_{datetime.now():%Y%m%d_%H%M%S}.png"))
+        except Exception:
+            pass
+        return {"success": False, "url_x": "",
+                "error": f"Post text not in X's compose box (box shows {(_x_box or '')[:40]!r}) — not posting the photo without text"}
+    print("    Post text confirmed in compose box")
 
     if no_submit:
         print("  --no-submit: skipping post")
