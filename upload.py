@@ -5893,25 +5893,53 @@ def main():
                 pass
         if _needs_refresh:
             print("Auto-refreshing Instagram token (30-day interval)...")
-            try:
-                _resp = requests.get(
-                    "https://graph.facebook.com/v21.0/oauth/access_token",
-                    params={"grant_type": "fb_exchange_token",
-                            "client_id": _ig_cfg["app_id"],
-                            "client_secret": _ig_cfg["app_secret"],
-                            "fb_exchange_token": _ig_cfg["access_token"]},
-                    timeout=15,
-                )
-                _resp.raise_for_status()
-                _new_token = _resp.json()["access_token"]
-                _ig_cfg["access_token"] = _new_token
-                _ig_cfg["token_last_refreshed"] = _date.today().isoformat()
+
+            def _ig_save_cfg():
                 config["accounts"]["instagram"] = _ig_cfg
                 with open(args.config, "w", encoding="utf-8") as _f:
                     json.dump(config, _f, indent=2, ensure_ascii=False)
-                print("  Instagram token refreshed and saved.")
+
+            def _ig_redact(_s):
+                # Request URLs carry the app secret and the token — never print them.
+                _s = str(_s)
+                for _secret in (_ig_cfg.get("app_secret"), _ig_cfg.get("access_token")):
+                    if _secret:
+                        _s = _s.replace(_secret, "***")
+                return _s
+
+            try:
+                # A token that never expires can't be exchanged (Graph answers 400),
+                # so check it first and only exchange tokens that do expire.
+                _tok = _ig_cfg["access_token"]
+                _dbg = requests.get("https://graph.facebook.com/debug_token",
+                                    params={"input_token": _tok, "access_token": _tok},
+                                    timeout=15)
+                _dd = _dbg.json().get("data", {}) if _dbg.ok else {}
+                if _dd.get("is_valid") and _dd.get("expires_at") == 0:
+                    _ig_cfg["token_last_refreshed"] = _date.today().isoformat()
+                    _ig_save_cfg()
+                    print("  Instagram token never expires — no refresh needed (next check in 30 days).")
+                else:
+                    _resp = requests.get(
+                        "https://graph.facebook.com/v21.0/oauth/access_token",
+                        params={"grant_type": "fb_exchange_token",
+                                "client_id": _ig_cfg["app_id"],
+                                "client_secret": _ig_cfg["app_secret"],
+                                "fb_exchange_token": _tok},
+                        timeout=15,
+                    )
+                    if not _resp.ok:
+                        try:
+                            _fb_msg = _resp.json().get("error", {}).get("message", "")
+                        except ValueError:
+                            _fb_msg = ""
+                        raise RuntimeError(f"HTTP {_resp.status_code} from Graph API: {_fb_msg}")
+                    _ig_cfg["access_token"] = _resp.json()["access_token"]
+                    _ig_cfg["token_last_refreshed"] = _date.today().isoformat()
+                    _ig_save_cfg()
+                    print("  Instagram token refreshed and saved.")
             except Exception as _e:
-                print(f"  WARNING: Instagram token auto-refresh failed: {_e}")
+                print(f"  WARNING: Instagram token auto-refresh failed: {_ig_redact(_e)}")
                 print(f"  Token unchanged — will retry on next run.")
 
     # Load and filter CSV
