@@ -3611,6 +3611,16 @@ def upload_to_x(page, post_text, image_path, no_submit=False):
         if _x_try:
             print(f"    Compose box not found — waiting and retrying ({_x_try + 1}/3)")
             page.wait_for_timeout(4000 * _x_try)
+        # 2026-12-11: X replaced the DraftJS editor with a plain <textarea>
+        # (no contenteditable, no data-testid). Fill the one in the compose dialog.
+        _x_ta = page.locator('[role="dialog"] textarea')
+        if _x_ta.count() == 0:
+            _x_ta = page.locator('textarea[aria-label="What\'s happening?"]')
+        if _x_ta.count() > 0:
+            _x_ta.first.fill(post_text, timeout=5000)
+            caption_ok = {"found": True, "tag": "TEXTAREA"}
+            print(f"    Compose area: {caption_ok}")
+            break
         caption_ok = page.evaluate("""(text) => {
             const vh = window.innerHeight;
             const candidates = document.querySelectorAll(
@@ -3663,7 +3673,11 @@ def upload_to_x(page, post_text, image_path, no_submit=False):
     try:
         with page.expect_file_chooser(timeout=5000) as fc_info:
             # The media button is an input[type=file] or a button with media icon
-            media_input = page.locator('input[type="file"][accept*="image"]')
+            # Prefer the compose dialog's input — the home timeline composer
+            # behind it has its own file input, which comes first in the DOM.
+            media_input = page.locator('[role="dialog"] input[type="file"][accept*="image"]')
+            if media_input.count() == 0:
+                media_input = page.locator('input[type="file"][accept*="image"]')
             if media_input.count() > 0:
                 media_input.first.set_input_files(image_path)
                 # Cancel the expect_file_chooser since we used set_input_files
@@ -3691,12 +3705,17 @@ def upload_to_x(page, post_text, image_path, no_submit=False):
     print("  Waiting for photo to process...")
     page.wait_for_timeout(WAIT_TIMES["x"])
 
+    # Dismiss any hashtag autocomplete dropdown before clicking Post
+    # (done before the text check, so a closed/cleared box is caught)
+    page.keyboard.press("Escape")
+    page.wait_for_timeout(500)
+
     # Never post the photo without its text (see the 2026-11 note above)
     _x_first = next((l.strip() for l in post_text.splitlines() if l.strip()), "")[:25]
     try:
         _x_box = page.evaluate("""() => Array.from(document.querySelectorAll(
-            '[data-testid^="tweetTextarea"], [contenteditable="true"]'))
-            .map(e => e.innerText || '').join(' ')""")
+            '[data-testid^="tweetTextarea"], [contenteditable="true"], textarea'))
+            .map(e => e.value || e.innerText || '').join(' ')""")
     except Exception:
         _x_box = ""
     if _x_first and _x_first not in (_x_box or ""):
@@ -3714,16 +3733,15 @@ def upload_to_x(page, post_text, image_path, no_submit=False):
         print("  --no-submit: skipping post")
         return {"success": True, "url_x": "NO_SUBMIT", "error": ""}
 
-    # Dismiss any hashtag autocomplete dropdown before clicking Post
-    page.keyboard.press("Escape")
-    page.wait_for_timeout(500)
-
     # Click "Post" button
     print("  Posting...")
     try:
         post_btn = page.locator('[data-testid="tweetButton"]')
+        _x_dlg_btn = page.locator('[role="dialog"] button:text-is("Post")')
         if post_btn.count() > 0:
             post_btn.first.click(timeout=5000)
+        elif _x_dlg_btn.count() > 0:
+            _x_dlg_btn.last.click(timeout=5000)
         else:
             # Fallback: find button with "Post" text
             post_btn = page.locator('button:has-text("Post")').last
