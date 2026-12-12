@@ -129,7 +129,9 @@ X_TWEET_JS = """(needle) => {
   for (const a of document.querySelectorAll('article')) {
     if (!norm(a.innerText).includes(needle)) continue;
     const link = Array.from(a.querySelectorAll('a[href]')).map(x => x.href).find(h => /\\/status\\/\\d+$/.test(h)) || '';
-    return {link, photos: a.querySelectorAll('[data-testid="tweetPhoto"] img').length};
+    // 2026-12-12: X dropped data-testid="tweetPhoto" (no testids left in articles);
+    // count the attached media images instead.
+    return {link, photos: a.querySelectorAll('[data-testid="tweetPhoto"] img, img[src*="pbs.twimg.com/media/"]').length};
   }
   return null;
 }"""
