@@ -11,6 +11,7 @@ apply it only when Erik approves ("fix N" on Telegram → Hermes runs `apply N`)
       Deterministic, no AI: check live code unchanged, back up, apply patch,
       syntax checks, commit + push, retry that one platform for that row.
   autofix.py skip N            discard a proposal
+  autofix.py remind            show the "fix still waiting" reminder text (upload_planner.py sends it)
   autofix.py status            list recent incidents
   autofix.py test --row R --platform P --error TEXT
       Fake incident: real diagnosis, but apply is forced to --dry.
@@ -19,6 +20,9 @@ Safety: the diagnosis session works on a separate git worktree in
 /root/autofix/incidents/N/repo — the live code is only changed by `apply`.
 Kill switch: touch /root/autofix/OFF (trigger does nothing while it exists).
 Added 2026-11-12 (Erik: option B — diagnose + prepare fix, apply on "go").
+2026-12-13: one diagnosis per problem — a new row failing with the same platform, error and
+last step as a waiting incident joins it (incidents/N/also.json) and is retried by its "fix N";
+upload_planner.py reminds Erik before the next upload while a fix is waiting.
 """
 import argparse
 import hashlib
@@ -48,7 +52,8 @@ LOGS = SCRIPT_DIR / "logs"
 
 MAX_SESSIONS_PER_DAY = 3
 MAX_TRIES_PER_KEY = 2          # a 2nd diagnosis only if the 1st fix didn't help
-EXPIRE_HOURS = 48
+EXPIRE_HOURS = 48              # counted from the last time the problem was seen
+DIAG_STALE_HOURS = 2           # a "diagnosing" incident older than this died (e.g. reboot)
 SESSION_TIMEOUT = 30 * 60
 UPLOAD_TIMEOUT = 40 * 60
 
@@ -217,10 +222,63 @@ def cleanup_worktree(inc):
     git("branch", "-D", f"autofix/{inc['id']}", check=False)
 
 
+# Other rows that hit the same problem. Kept in their own file because the detached
+# diagnosis holds incident.json in memory and would overwrite them when it saves.
+def also_rows(inc):
+    try:
+        return json.loads((inc_dir(inc["id"]) / "also.json").read_text())
+    except Exception:
+        return []
+
+
+def add_also(inc, f):
+    rows = also_rows(inc) + [{"row": f["row"], "title": row_title(f["row"]), "source": f["source"],
+                              "error": f["error"], "seen": now().isoformat(timespec="seconds")}]
+    tmp = inc_dir(inc["id"]) / "also.json.tmp"
+    tmp.write_text(json.dumps(rows, indent=1))
+    tmp.replace(inc_dir(inc["id"]) / "also.json")
+
+
+def expires_at(inc):
+    seen = [inc["created"]] + [a["seen"] for a in also_rows(inc)]
+    return max(datetime.fromisoformat(s) for s in seen) + timedelta(hours=EXPIRE_HOURS)
+
+
+def _norm(text):
+    """Error/step text without the parts that differ between rows (ids, numbers, URLs, quotes)."""
+    text = re.sub(r"https?://\S+|PH-\d+-\d+", "", text or "")
+    text = re.sub(r"'[^']*'|\"[^\"]*\"", "", text) if text.count("'") % 2 == 0 else text
+    return re.sub(r"\W+", " ", re.sub(r"\d+", "", text)).strip().lower()
+
+
+def last_step(raw, code):
+    """The step printed just before this platform's last FAILED line — tells two failures
+    with the same generic text ("Timeout exceeded") apart."""
+    try:
+        lines = [l for l in Path(raw).read_text(errors="replace").splitlines() if l.strip()]
+    except Exception:
+        return ""
+    names = "|".join(re.escape(a) for a in ALIASES.get(code, [code]))
+    hits = [i for i, l in enumerate(lines) if re.match(rf"^\s+(?:{names}): FAILED", l)]
+    return _norm(lines[hits[-1] - 1]) if hits and hits[-1] else ""
+
+
+def same_problem(inc, f):
+    if inc.get("test") or inc["platform"] != f["platform"] or inc["source"] != "run" or f["source"] != "run":
+        return False
+    if inc["status"] == "diagnosing":
+        if now() - datetime.fromisoformat(inc["created"]) > timedelta(hours=DIAG_STALE_HOURS):
+            return False
+    elif inc["status"] != "ready":
+        return False
+    step = last_step(f["raw_log"], f["platform"])
+    return bool(step) and _norm(inc["error"]) == _norm(f["error"]) and \
+        step == last_step(inc.get("raw_log"), inc["platform"])
+
+
 def expire_old():
     for inc in all_incs():
-        if inc["status"] in ("ready", "retry_only", "diagnosing") and \
-                now() - datetime.fromisoformat(inc["created"]) > timedelta(hours=EXPIRE_HOURS):
+        if inc["status"] in ("ready", "retry_only", "diagnosing") and now() > expires_at(inc):
             inc["status"] = "expired"
             save_inc(inc)
             cleanup_worktree(inc)
@@ -306,6 +364,55 @@ def new_incident(st, f, since, status, test=False):
     return inc
 
 
+def retry_scope(inc):
+    """' and retry X for PH-1, PH-2' — what "fix N" will do after applying the patch."""
+    res, name = inc.get("result", {}), NAME.get(inc["platform"], inc["platform"])
+    if inc["platform"] == "YOUPIC":
+        return " and let the YouPic catch-up retry it"
+    if res.get("post_exists") is True or not res.get("retry_safe"):
+        return f" (no retry of {name} — {'post already live' if res.get('post_exists') else 'retry not judged safe'})"
+    extra = [a["row"] for a in also_rows(inc)]
+    return f" and retry {name} for {', '.join([inc['row']] + extra)}" + ("" if extra else " only")
+
+
+def reminder_text(due=None):
+    """Text about fixes still waiting for "fix N", or "" if none. `due` = today's rows (dicts)."""
+    from zoneinfo import ZoneInfo
+    expire_old()
+    tz, out = ZoneInfo("Asia/Jerusalem"), []
+    for inc in all_incs():
+        if inc["status"] != "ready" or inc.get("test"):
+            continue
+        name = NAME.get(inc["platform"], inc["platform"])
+        rows = ", ".join([inc["row"]] + [a["row"] for a in also_rows(inc)])
+        since = datetime.fromisoformat(inc["created"]).astimezone(tz)
+        until = expires_at(inc).astimezone(tz)
+        msg = f"⚠️ Fix {inc['id']} is still waiting — {name} problem since {since:%a %d %b} ({rows})."
+        hit = [r["upload_id"] for r in due or []
+               if inc["platform"] in re.split(r"[^A-Z0-9]+", (r.get("platforms") or "").upper())]
+        if hit:
+            msg += f"\nUntil it's applied, expect the same {name} problem on today's upload ({', '.join(hit)})."
+        msg += (f"\nReply \"fix {inc['id']}\" to apply it{retry_scope(inc)}, or \"skip {inc['id']}\"."
+                f" The offer ends {until:%a %H:%M}.")
+        out.append(msg)
+    return "\n\n".join(out)
+
+
+def remind(due=None):
+    """Called by upload_planner.py. Never raises — a reminder must not stop an upload."""
+    try:
+        text = reminder_text(due)
+        if text:
+            notify(text)
+    except Exception as e:
+        print(f"  (doctor reminder failed: {e})")
+
+
+def cmd_remind(args):
+    print(reminder_text() or "No fix is waiting.")
+    return 0
+
+
 def cmd_trigger(args):
     if OFF.exists():
         print("autofix is switched off (/root/autofix/OFF).")
@@ -327,6 +434,10 @@ def cmd_trigger(args):
         if any(i["status"] in ("diagnosing", "ready", "retry_only") for i in key_incs):
             print(f"{f['row']} {f['platform']}: already being handled")
             continue
+        if any(a["row"] == f["row"] for i in prior if i["platform"] == f["platform"]
+               and i["status"] in ("diagnosing", "ready") for a in also_rows(i)):
+            print(f"{f['row']} {f['platform']}: already added to a waiting incident")
+            continue
         if len(key_incs) >= MAX_TRIES_PER_KEY:
             lines.append(f"• {NAME.get(f['platform'])} for {f['row']} failed again ({f['error'][:120]}). "
                          f"Already tried {len(key_incs)}× — leaving it for you/Claude.")
@@ -342,12 +453,26 @@ def cmd_trigger(args):
                 msg += f"\n  Reply \"fix {inc['id']}\" to retry it now, or \"skip {inc['id']}\"."
             lines.append(msg)
             continue
+        twin = next((i for i in reversed(prior) if same_problem(i, f)), None)
+        if twin:
+            add_also(twin, f)
+            t = row_title(f["row"])
+            msg = (f"• ⚠️ {NAME.get(f['platform'])} failed again, now for {f['row']}" + (f' "{t}"' if t else "")
+                   + f" — same problem as #{twin['id']} ({twin['row']}), so no new diagnosis.")
+            if twin["status"] == "ready":
+                msg += (f"\n  The fix is still waiting for you. Reply \"fix {twin['id']}\" to apply it"
+                        f"{retry_scope(twin)}, or \"skip {twin['id']}\".")
+            else:
+                msg += f"\n  #{twin['id']} is being diagnosed now — its report will cover this row too."
+            lines.append(msg)
+            continue
         if sessions_today >= MAX_SESSIONS_PER_DAY:
             inc = new_incident(st, f, since, "no_fix")
             lines.append(f"• #{inc['id']} {label(inc)} failed ({f['error'][:150]}). "
                          f"Daily limit of {MAX_SESSIONS_PER_DAY} diagnoses reached — not diagnosed.")
             continue
         inc = new_incident(st, f, since, "diagnosing")
+        prior.append(inc)
         sessions_today += 1
         detach(["diagnose", str(inc["id"])], inc_dir(inc["id"]) / "worker.log")
         lines.append(f"• #{inc['id']} {label(inc)} failed: {f['error'][:200]}\n  Diagnosing now — I'll report back (≤30 min).")
@@ -639,15 +764,9 @@ def finish_diagnosis(inc, repo):
             return
         inc["status"] = "ready"
         save_inc(inc)
-        if inc["platform"] == "YOUPIC":
-            retry = "and let the YouPic catch-up retry it"
-        elif res.get("post_exists") is True or not res.get("retry_safe"):
-            retry = f"(no retry of {NAME.get(inc['platform'])} — {'post already live' if res.get('post_exists') else 'retry not judged safe'})"
-        else:
-            retry = f"and retry {NAME.get(inc['platform'])} for {inc['row']} only"
         notify(head + f"\nFix ({res.get('confidence', '?')} confidence, {', '.join(files)}, {stat}): "
                       f"{res.get('summary', '')}\n"
-                      f"Reply \"fix {inc['id']}\" to apply it {retry}, or \"skip {inc['id']}\"."
+                      f"Reply \"fix {inc['id']}\" to apply it{retry_scope(inc)}, or \"skip {inc['id']}\"."
                + (f"\nNote: {res['notes'][:300]}" if res.get("notes") else ""))
     else:
         inc["status"] = "no_fix"
@@ -732,11 +851,26 @@ def cmd_apply(args):
     inc["applied"] = now().isoformat(timespec="seconds")
     save_inc(inc)
     retry_note = do_retry(inc, steps)
+    extra = also_rows(inc)
+    if extra:
+        res = inc.get("result", {})
+        # Only carry on to the other rows when the first one shows the fix works (or it was
+        # already posted by hand) and the diagnosis judged a retry safe.
+        if inc["platform"] != "YOUPIC" and res.get("retry_safe") and res.get("post_exists") is not True and \
+                (retry_note.startswith("✅") or "is already set for" in retry_note):
+            retry_note = f"{inc['row']}: {retry_note}"
+            for a in extra:
+                note = do_retry({**inc, "row": a["row"], "source": a["source"]}, steps, log=f"retry_{a['row']}.log")
+                retry_note += f"\n{a['row']}: {note}"
+                if not note.startswith("✅") and "is already set for" not in note:
+                    break
+        elif inc["platform"] != "YOUPIC":
+            retry_note += f"\nAlso affected, not retried: {', '.join(a['row'] for a in extra)} — ask Claude."
     notify(f"🩺 #{inc['id']} {label(inc)}\n" + "\n".join(f"✓ {s}" for s in steps) + f"\n{retry_note}")
     return 0
 
 
-def do_retry(inc, steps):
+def do_retry(inc, steps, log="retry.log"):
     res = inc.get("result", {})
     p, row = inc["platform"], inc["row"]
     if inc["status"] == "applied" and inc.get("files") is not None:
@@ -761,7 +895,7 @@ def do_retry(inc, steps):
         return "Not retried — the browser was busy for 30 min. Reply again later."
     d = inc_dir(inc["id"])
     try:
-        with open(d / "retry.log", "w") as fh:
+        with open(d / log, "w") as fh:
             r = subprocess.run([PY, "upload.py", "--row", row, "--platform", p, "--skip-login-check"],
                                cwd=SCRIPT_DIR, stdout=fh, stderr=subprocess.STDOUT, timeout=UPLOAD_TIMEOUT,
                                env={**os.environ, "DISPLAY": ":99"})
@@ -777,7 +911,7 @@ def do_retry(inc, steps):
                          cwd=SCRIPT_DIR, stdout=open(d / "verify.log", "w"), stderr=subprocess.STDOUT,
                          start_new_session=True, env={**os.environ, "DISPLAY": ":99"})
         return f"✅ Retry worked — {url}\n(the usual verification follows in a few minutes)"
-    return f"❌ Retry still failed (rc={rc}). Log: /root/autofix/incidents/{inc['id']}/retry.log — ask Claude."
+    return f"❌ Retry still failed (rc={rc}). Log: /root/autofix/incidents/{inc['id']}/{log} — ask Claude."
 
 
 def cmd_skip(args):
@@ -800,7 +934,8 @@ def cmd_status(args):
     for i in incs:
         r = i.get("result", {})
         print(f"#{i['id']:<3} {i['created'][:16]}  {i['row']} {NAME.get(i['platform'], i['platform']):<10} "
-              f"{i['status']:<10}{' TEST' if i.get('test') else ''}  {(r.get('summary') or r.get('cause') or i['error'])[:90]}")
+              f"{i['status']:<10}{' TEST' if i.get('test') else ''}"
+              f"{''.join(' +' + a['row'] for a in also_rows(i))}  {(r.get('summary') or r.get('cause') or i['error'])[:90]}")
     print("Switched OFF" if OFF.exists() else "Switched on")
     return 0
 
@@ -830,6 +965,7 @@ def main():
     a.add_argument("--background", action="store_true")
     s = sub.add_parser("skip")
     s.add_argument("id", type=int)
+    sub.add_parser("remind")
     stt = sub.add_parser("status")
     stt.add_argument("-n", type=int, default=10)
     te = sub.add_parser("test")
@@ -839,7 +975,7 @@ def main():
     args = ap.parse_args()
     INC.mkdir(parents=True, exist_ok=True)
     return {"trigger": cmd_trigger, "diagnose": cmd_diagnose, "apply": cmd_apply, "skip": cmd_skip,
-            "status": cmd_status, "test": cmd_test}[args.cmd](args)
+            "remind": cmd_remind, "status": cmd_status, "test": cmd_test}[args.cmd](args)
 
 
 if __name__ == "__main__":

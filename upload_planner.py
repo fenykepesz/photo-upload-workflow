@@ -195,6 +195,7 @@ def plan(dry_run=False):
         log(f"plan {today}: nothing due")
         if not dry_run:
             notify("📭 No upload today." + tail)
+            doctor_reminder([])
         return 0
 
     if st.get("date") == today and st.get("job_id") and _job_pending(st["job_id"]):
@@ -215,7 +216,18 @@ def plan(dry_run=False):
                 "rows": [r["upload_id"] for r in rows]})
     log(f"plan {today}: {describe(rows)} at {fmt_local(run_at)} (job {job_id})")
     notify(f"📅 Today's upload: {describe(rows)} at {fmt_local(run_at)}.")
+    doctor_reminder(rows)
     return 0
+
+
+def doctor_reminder(rows):
+    """Upload doctor: remind Erik while a fix waits for his "fix N" (2026-12-13).
+    Goes to his direct chat only — that's where the reply has to go."""
+    try:
+        import autofix
+        autofix.remind(rows)
+    except BaseException as e:      # never let this stop the upload
+        log(f"doctor reminder failed: {e}")
 
 
 def lock_busy():
@@ -241,7 +253,8 @@ def run():
                 notify(f"🚀 Upload starts in {round(wait / 60)} min ({fmt_local(run_at)}): {describe(rows)}. "
                        "Stay off the platforms until the summary arrives (~15 min).")
                 log(f"run: reminder sent, starting at {fmt_local(run_at)}")
-            time.sleep(wait)
+                doctor_reminder(rows)
+            time.sleep(max(0, (run_at - datetime.now(timezone.utc)).total_seconds()))
     if PAUSE_FILE.exists():
         log("run: paused — skipped")
         notify("⏸ Scheduled upload skipped — uploads are paused.")
