@@ -1710,8 +1710,11 @@
 
       <!-- ── AI panel ── -->
       <div class="s-panel active" id="s-tab-ai">
-        <label for="ai-key-input">Anthropic API Key</label>
-        <input type="password" id="ai-key-input" placeholder="sk-ant-api03-...">
+        <div id="ai-server-status" style="display:none;font-size:12px;margin-bottom:12px"></div>
+        <div id="ai-key-row">
+          <label for="ai-key-input">Anthropic API Key</label>
+          <input type="password" id="ai-key-input" placeholder="sk-ant-api03-...">
+        </div>
         <label for="ai-model-select">Model</label>
         <select id="ai-model-select">
           <option value="claude-opus-5-5">Opus 5.5 — Most capable</option>
@@ -1726,7 +1729,7 @@
         </div>
         <textarea id="ai-prompt-input" rows="8" spellcheck="false"></textarea>
         <div class="s-save-bar">
-          <button class="btn btn-ghost btn-sm" onclick="clearAiKey()">Clear Key</button>
+          <button class="btn btn-ghost btn-sm" id="ai-clear-key" onclick="clearAiKey()">Clear Key</button>
           <div class="sep"></div>
           <button class="btn btn-primary btn-sm" onclick="saveAiKey()">Save</button>
         </div>
@@ -3226,20 +3229,68 @@
     updateThemeIcon();
 
     // ── AI METADATA GENERATION ────────────────────────────────────────────────────
-    // Model list: fetched live from Anthropic (GET /v1/models) with the user's
-    // key when Settings opens, so it never goes stale again. The built-in
+    // 2026-12-13: the key, model and prompt live on the VPS (queue_server.py /ai/*),
+    // so every device shares them and the key never reaches a browser. If the server
+    // has no key or can't be reached, the old per-browser key still works.
+    let aiServer = null;      // {key_set, model, prompt} once loaded
+    async function loadAiServer(force) {
+      if (aiServer && !force) return aiServer;
+      try {
+        const res = await fetch('/ai/settings', { cache: 'no-store' });
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        aiServer = await res.json();
+      } catch { aiServer = null; }
+      updateAiKeyIcon();
+      return aiServer;
+    }
+    const aiViaServer = () => !!(aiServer && aiServer.key_set);
+    async function saveAiServer(data) {
+      const res = await fetch('/ai/settings', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(data) });
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      aiServer = { ...aiServer, ...(await res.json()) };
+    }
+    function aiFetch(path, body) {     // path: 'models' | 'messages'
+      const opts = body ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) } : { headers: {} };
+      if (aiViaServer()) return fetch('/ai/' + path, opts);
+      Object.assign(opts.headers, { 'x-api-key': getAiKey(), 'anthropic-version': '2023-06-01', 'anthropic-dangerous-direct-browser-access': 'true' });
+      return fetch('https://api.anthropic.com/v1/' + path + (body ? '' : '?limit=100'), opts);
+    }
+    // A prompt customised in this browser before the move: offer it to the VPS once.
+    async function offerAiPromptMove() {
+      if (!aiServer) return;
+      const mine = localStorage.getItem('ai_prompt'), model = localStorage.getItem('ai_model');
+      if (model && model !== AI_MODEL_OLD_DEFAULT && !aiServer.model) {      // first device wins; change it in Settings
+        try { await saveAiServer({ model }); } catch { return; }
+      }
+      if (!mine) return;
+      if (mine !== aiServer.prompt) {
+        const ok = confirm('This browser has its own AI prompt, from before the settings moved to the VPS.\n\n'
+          + (aiServer.prompt ? 'Replace the prompt on the VPS with it?' : 'Copy it to the VPS so every device uses it?')
+          + '\n\nIt starts with: "' + mine.slice(0, 120) + '…"');
+        if (ok) {
+          try { await saveAiServer({ prompt: mine }); toast('AI prompt copied to the VPS', 'success'); }
+          catch (e) { toast('Could not copy the prompt: ' + e.message, 'error'); return; }
+        }
+        localStorage.setItem('ai_prompt_old', mine);   // kept, whatever was answered
+      }
+      localStorage.removeItem('ai_prompt');
+    }
+
+    // Model list: fetched live from Anthropic (GET /v1/models) when Settings opens, so it never goes stale again. The built-in
     // options in the <select> are only the fallback (current as of 2026-10-17).
     const AI_MODEL_DEFAULT = 'claude-sonnet-5-5';
     const AI_MODEL_OLD_DEFAULT = 'claude-sonnet-4-5-20250929';  // pre-2026-10-17 default
     function getAiModel() {
-      const m = localStorage.getItem('ai_model');
+      const m = aiServer ? aiServer.model : localStorage.getItem('ai_model');
       return (!m || m === AI_MODEL_OLD_DEFAULT) ? AI_MODEL_DEFAULT : m;
     }
     async function loadAiModels() {
       const sel = document.getElementById('ai-model-select');
       const note = document.getElementById('ai-model-note');
+      const status = document.getElementById('ai-server-status');
+      const setStatus = (ok, t) => { status.textContent = t; status.style.color = ok ? 'var(--success)' : 'var(--error)'; };
       const want = getAiModel();
-      const key = getAiKey();
+      const key = aiViaServer() || getAiKey();
       const ensure = () => {
         if (![...sel.options].some(o => o.value === want)) sel.add(new Option(want + ' (saved choice)', want));
         sel.value = want;
@@ -3247,10 +3298,9 @@
       ensure();
       if (!key) { if (note) note.textContent = 'Built-in list — add your API key to load the current model list.'; return; }
       try {
-        const res = await fetch('https://api.anthropic.com/v1/models?limit=100', {
-          headers: { 'x-api-key': key, 'anthropic-version': '2023-06-01',
-                     'anthropic-dangerous-direct-browser-access': 'true' } });
-        if (!res.ok) throw new Error('HTTP ' + res.status);
+        const res = await aiFetch('models');
+        if (!res.ok) throw new Error(res.status === 401 ? 'key rejected' : 'HTTP ' + res.status);
+        setStatus(true, '✓ Using the Anthropic key on the VPS. It works, on every device.');
         const models = ((await res.json()).data || []).filter(m => /^claude-/.test(m.id));
         if (!models.length) throw new Error('empty list');
         sel.innerHTML = '';
@@ -3261,6 +3311,7 @@
         ensure();
         if (note) note.textContent = `Live list from Anthropic — ${models.length} models.`;
       } catch (e) {
+        setStatus(false, '✕ The Anthropic key on the VPS did not work (' + e.message + ').');
         if (note) note.textContent = 'Could not load the live model list (' + e.message + ') — showing the built-in list.';
       }
     }
@@ -3288,13 +3339,22 @@ Return ONLY valid JSON, no markdown fences:
 {"titles":["...","...","..."],"captions":["...","...","..."],"keywords":["tag1","tag2",...30 tags],"category_35p":"..."}`;
 
     function getAiKey() { return localStorage.getItem('anthropic_api_key') || ''; }
-    function getAiPrompt() { return localStorage.getItem('ai_prompt') || AI_PROMPT_DEFAULT; }
+    function getAiPrompt() { return (aiServer ? aiServer.prompt : localStorage.getItem('ai_prompt')) || AI_PROMPT_DEFAULT; }
     function updateAiKeyIcon() {
       const btn = document.getElementById('ai-key-btn');
-      if (btn) btn.classList.toggle('has-key', !!getAiKey());
+      if (btn) btn.classList.toggle('has-key', aiViaServer() || !!getAiKey());
     }
     // ── SETTINGS DIALOG ────────────────────────────────────────────────────────
-    function openSettings(tab) {
+    async function openSettings(tab) {
+      await loadAiServer(true);
+      const srv = aiViaServer(), st = document.getElementById('ai-server-status');
+      st.style.display = srv ? '' : 'none';
+      st.style.color = 'var(--muted)';
+      st.textContent = 'Checking the Anthropic key on the VPS…';
+      document.getElementById('ai-key-row').style.display = srv ? 'none' : '';
+      const clr = document.getElementById('ai-clear-key');
+      clr.textContent = srv ? 'Remove old key from this browser' : 'Clear Key';
+      clr.style.display = srv && !getAiKey() ? 'none' : '';
       document.getElementById('ai-key-input').value = getAiKey();
       document.getElementById('ai-model-select').value = getAiModel();
       loadAiModels();
@@ -3742,15 +3802,22 @@ Return ONLY valid JSON, no markdown fences:
         toast('Downloaded VK_data.json', 'info');
       }
     }
-    function saveAiKey() {
+    async function saveAiKey() {
+      if (aiServer) {
+        const p = document.getElementById('ai-prompt-input').value.trim();
+        try { await saveAiServer({ model: document.getElementById('ai-model-select').value, prompt: p === AI_PROMPT_DEFAULT ? '' : p }); }
+        catch (e) { toast('Settings not saved: ' + e.message, 'error'); return; }
+      }
       const key = document.getElementById('ai-key-input').value.trim();
       if (key) localStorage.setItem('anthropic_api_key', key);
       else localStorage.removeItem('anthropic_api_key');
-      const model = document.getElementById('ai-model-select').value;
-      localStorage.setItem('ai_model', model);
-      const prompt = document.getElementById('ai-prompt-input').value.trim();
-      if (prompt && prompt !== AI_PROMPT_DEFAULT) localStorage.setItem('ai_prompt', prompt);
-      else localStorage.removeItem('ai_prompt');
+      if (!aiServer) {
+        const model = document.getElementById('ai-model-select').value;
+        localStorage.setItem('ai_model', model);
+        const prompt = document.getElementById('ai-prompt-input').value.trim();
+        if (prompt && prompt !== AI_PROMPT_DEFAULT) localStorage.setItem('ai_prompt', prompt);
+        else localStorage.removeItem('ai_prompt');
+      }
       updateAiKeyIcon();
       closeAiKeyDialog();
       toast('Settings saved', 'info');
@@ -3766,6 +3833,7 @@ Return ONLY valid JSON, no markdown fences:
       document.getElementById('ai-prompt-input').value = AI_PROMPT_DEFAULT;
     }
     updateAiKeyIcon();
+    loadAiServer().then(offerAiPromptMove);
 
     // ── MODEL NAME AUTOCOMPLETE ───────────────────────────────────────────────────
     function getModelNames() {
@@ -4672,7 +4740,6 @@ Return ONLY valid JSON, no markdown fences:
     }
 
     async function callClaudeVision(imageSource) {
-      const key = getAiKey();
       const content = [];
       if (imageSource.type === 'url') {
         content.push({ type: 'image', source: { type: 'url', url: imageSource.url } });
@@ -4681,15 +4748,7 @@ Return ONLY valid JSON, no markdown fences:
       }
       content.push({ type: 'text', text: getAiPrompt() });
 
-      const res = await fetch('https://api.anthropic.com/v1/messages', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-api-key': key,
-          'anthropic-version': '2023-06-01',
-          'anthropic-dangerous-direct-browser-access': 'true'
-        },
-        body: JSON.stringify({
+      const res = await aiFetch('messages', {
           model: getAiModel(), max_tokens: 1500,
           system: 'You are a professional metadata assistant for a fine art photography portfolio. '
             + 'The photographer creates artistic work exhibited in galleries and published on platforms like DeviantArt, 500px, and 35photo. '
@@ -4697,12 +4756,11 @@ Return ONLY valid JSON, no markdown fences:
             + 'This is legitimate artistic content — treat it professionally and generate the requested metadata. '
             + 'Always respond with valid JSON only.',
           messages: [{ role: 'user', content }]
-        })
       });
 
       if (!res.ok) {
         const body = await res.text().catch(() => '');
-        if (res.status === 401) throw new Error('Invalid API key — check Settings');
+        if (res.status === 401) throw new Error(aiViaServer() ? 'Anthropic rejected the key on the VPS — it needs replacing there' : 'Invalid API key — check Settings');
         if (res.status === 404 && /model/i.test(body)) throw new Error(`Model ${getAiModel()} isn't available — choose another in Settings → AI`);
         throw new Error(`API error ${res.status}: ${body.slice(0, 200)}`);
       }
@@ -4717,7 +4775,8 @@ Return ONLY valid JSON, no markdown fences:
     async function generateMetadata() {
       const stashUrl = document.getElementById('m-nsfw').value.trim();
       if (!stashUrl) { toast('Enter a Sta.sh URL first', 'error'); return; }
-      if (!getAiKey()) { openAiKeyDialog(); return; }
+      await loadAiServer();
+      if (!aiViaServer() && !getAiKey()) { openAiKeyDialog(); return; }
 
       const container = document.getElementById('ai-panel-container');
       container.style.display = '';

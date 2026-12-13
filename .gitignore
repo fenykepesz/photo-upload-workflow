@@ -70,6 +70,9 @@ restart_vnc.sh
 # repo instead.
 queue_server.py
 
+# AI model + prompt shared by all browsers (written by queue_server.py)
+ai_settings.json
+
 # Runtime artifacts / caches — regenerated, never meaningful to diff
 hermes_version_cache.json
 infra_update_cache.json
