@@ -1,8 +1,15 @@
 #!/usr/bin/env python3
 """
-FB film group poster: posts ticked film photos to ONE Facebook group
-("חדר חושך", Erik's analog group), at most once every 48h, at a random
-evening time. Added 2026-11-21 (Erik).
+FB group poster: posts ticked photos to Facebook groups, one photo per group
+at most once every 48h, at a random evening time.
+  film (default)      "חדר חושך", Erik's analog group. Added 2026-11-21 (Erik).
+  --group portrait    "Art of Portrait Photography". Added 2026-12-13 (Erik).
+Everything below describes the film group; see GROUPS for what differs:
+the portrait group takes film and digital, has its own columns
+(fb_group_portrait / url_fb_group_portrait), state, log and off switch
+(FBG_PORTRAIT_OFF), never posts on an evening the film group uses, and
+refuses NSFW / nude rows completely — its rule 1 bans nudes AND censored
+versions, so the safe image is no way around it.
 
 Deliberately separate from upload.py — the daily upload run is untouched.
 Only upload.py's helpers are borrowed (browser profile, image cache /
@@ -33,6 +40,7 @@ Usage:
   fbgroup_poster.py status            show state + waiting rows; no browser
   fbgroup_poster.py test --row ID     fill the group composer, DON'T post, close it
   fbgroup_poster.py post --row ID     post this row now (manual; ignores the 48h gap)
+  add --group portrait to any of these for the portrait group
 """
 
 import argparse
@@ -50,20 +58,44 @@ SCRIPT_DIR = Path(__file__).parent.resolve()
 sys.path.insert(0, str(SCRIPT_DIR))
 import upload as u  # noqa: E402
 
-GROUP_URL = "https://www.facebook.com/groups/1590311844551126"
-GROUP_NAME = "חדר חושך"
+GROUPS = {
+    "film": {
+        "url": "https://www.facebook.com/groups/1590311844551126", "name": "חדר חושך",
+        "label": "FB film group", "tick": "fb_group", "link": "url_fb_group",
+        "files": "fbgroup", "kill": "FBG_OFF", "job_script": "fbgroup_run.sh",
+        "job_name": "FB Film Group Post (one-off)", "yields_to": None, "check_pending": False},
+    "portrait": {
+        "url": "https://www.facebook.com/groups/artofportraitphotography", "name": "Art of Portrait Photography",
+        "label": "FB portrait group", "tick": "fb_group_portrait", "link": "url_fb_group_portrait",
+        "files": "fbgroup_portrait", "kill": "FBG_PORTRAIT_OFF", "job_script": "fbgroup_portrait_run.sh",
+        "job_name": "FB Portrait Group Post (one-off)", "yields_to": "film", "check_pending": True},
+}
+G = "film"                         # set once by select_group()
+CFG = GROUPS[G]
+GROUP_URL, GROUP_NAME = CFG["url"], CFG["name"]
 WINDOW = ((17, 0), (21, 0))        # Israel time — away from the 12–15 daily upload
 MIN_GAP_H = 48                     # Erik: every 2 days at most
 MAX_ATTEMPTS = 2                   # per row, then given up (one Telegram note)
 TZ = ZoneInfo("Asia/Jerusalem")
 
 LOCK_FILE = SCRIPT_DIR / ".upload.lock"
-KILL_FILE = SCRIPT_DIR / "FBG_OFF"
-STATE_FILE = SCRIPT_DIR / "logs" / "fbgroup_state.json"
-LOG_FILE = SCRIPT_DIR / "logs" / "fbgroup.log"
+KILL_FILE = SCRIPT_DIR / CFG["kill"]
+STATE_FILE = SCRIPT_DIR / "logs" / f"{CFG['files']}_state.json"
+LOG_FILE = SCRIPT_DIR / "logs" / f"{CFG['files']}.log"
 HERMES = "/usr/local/bin/hermes"
-JOB_SCRIPT = "fbgroup_run.sh"      # under ~/.hermes/scripts/
-ONEOFF_NAME = "FB Film Group Post (one-off)"
+JOB_SCRIPT = CFG["job_script"]     # under ~/.hermes/scripts/
+ONEOFF_NAME = CFG["job_name"]
+
+
+def select_group(name):
+    """Point the module at one group (its URL, columns, state, log, off switch, job)."""
+    global G, CFG, GROUP_URL, GROUP_NAME, KILL_FILE, STATE_FILE, LOG_FILE, JOB_SCRIPT, ONEOFF_NAME
+    G, CFG = name, GROUPS[name]
+    GROUP_URL, GROUP_NAME = CFG["url"], CFG["name"]
+    KILL_FILE = SCRIPT_DIR / CFG["kill"]
+    STATE_FILE = SCRIPT_DIR / "logs" / f"{CFG['files']}_state.json"
+    LOG_FILE = SCRIPT_DIR / "logs" / f"{CFG['files']}.log"
+    JOB_SCRIPT, ONEOFF_NAME = CFG["job_script"], CFG["job_name"]
 
 
 # ── helpers ────────────────────────────────────────────────────
@@ -132,6 +164,20 @@ def film_caption(row):
     return "\n".join(parts)
 
 
+def portrait_caption(row):
+    """Erik's usual style in that group: "Model: Naomi", plus the gear for film photos.
+    Anonymous / unnamed models → the photo's title instead."""
+    model = (row.get("model_name") or "").strip()
+    first = f"Model: {model}" if model and model.lower() != "anonymous" else (row.get("title") or "").strip()
+    gear = [l for l in film_caption(row).splitlines() if not l.startswith("Developed by")] \
+        if is_true(row.get("film_used")) else []
+    return "\n".join([first] + gear).strip()
+
+
+def group_caption(row):
+    return portrait_caption(row) if G == "portrait" else film_caption(row)
+
+
 def row_label(row):
     t = (row.get("title") or "").strip()
     return f'{row["upload_id"]} "{t}"' if t else row["upload_id"]
@@ -139,6 +185,8 @@ def row_label(row):
 
 def problem(row):
     """Why a ticked row can't be posted (None = OK). Safety rules live here."""
+    if G == "portrait":
+        return portrait_problem(row)
     if not is_true(row.get("film_used")):
         return "Film used is not ticked"
     if not film_caption(row):
@@ -152,8 +200,39 @@ def problem(row):
     return None
 
 
+def portrait_problem(row):
+    """Group rules 1 and 6: no nudes, no censored versions, no landscapes / pets."""
+    if is_true(row.get("da_nsfw_flag")):
+        return "it's marked NSFW, and this group allows no nudes, censored versions included"
+    if (row.get("stash_url_safe") or "").strip():
+        return "it has a Safe URL, so the original looks NSFW — this group allows no nudes or censored versions"
+    cats = f"{row.get('category_35p') or ''} {row.get('category_500px') or ''}".strip()
+    if re.search(r"nud|erotic|boudoir", cats, re.I):
+        return f"its category is {cats} — this group allows no nudes"
+    if re.search(r"landscape|nature|animal|wildlife|city|architect", cats, re.I):
+        return f"its category is {cats} — this group is for portraits only"
+    if not portrait_caption(row):
+        return "no model name and no title for the caption"
+    return None
+
+
 def ticked(rows):
-    return [r for r in rows if is_true(r.get("fb_group")) and not (r.get("url_fb_group") or "").strip()]
+    return [r for r in rows if is_true(r.get(CFG["tick"])) and not (r.get(CFG["link"]) or "").strip()]
+
+
+def other_group_tonight():
+    """True if the group we yield to posted today or has a post scheduled for today."""
+    if not CFG["yields_to"]:
+        return False
+    try:
+        st = json.loads((SCRIPT_DIR / "logs" / f"{GROUPS[CFG['yields_to']]['files']}_state.json").read_text())
+    except Exception:
+        return False
+    today = now_utc().astimezone(TZ).date()
+    for iso in (st.get("last_post"), (st.get("scheduled") or {}).get("run_at")):
+        if iso and datetime.fromisoformat(iso).astimezone(TZ).date() == today:
+            return True
+    return False
 
 
 def candidates(rows, st):
@@ -176,7 +255,7 @@ def warn_ineligible(rows, st):
         if why and r["upload_id"] not in st["warned"]:
             st["warned"].append(r["upload_id"])
             log(r["upload_id"], "not eligible", why)
-            notify(f"⚠️ FB film group: {row_label(r)} is ticked but won't be posted — {why}. "
+            notify(f"⚠️ {CFG['label']}: {row_label(r)} is ticked but won't be posted — {why}. "
                    f"Fix it in the queue form and it'll be picked up.")
 
 
@@ -389,6 +468,20 @@ def dismiss_popups(page):
 POST_ID_RE = re.compile(r"/groups/[^/\"\\]+/(?:posts|permalink)/(\d{6,})")
 
 
+def is_pending(page, caption):
+    """Our own "Pending" list in the group. True / False, None if it couldn't be read.
+    Safer than looking for the word "pending" anywhere on a busy English group page."""
+    try:
+        page.goto(GROUP_URL + "/my_pending_content", wait_until="domcontentloaded", timeout=45000)
+        page.wait_for_timeout(6000)
+        body = page.inner_text("body", timeout=5000)
+    except Exception:
+        return None
+    if caption.splitlines()[0] in body:
+        return True
+    return False if "No posts to show" in body else None
+
+
 def find_post_url(page, caption, net_hits=()):
     """The new post's link. 1) from Facebook's own reply to the Post click,
     2) the group feed: the newest post with our caption — its timestamp link only
@@ -416,6 +509,8 @@ def find_post_url(page, caption, net_hits=()):
                 m = POST_ID_RE.search(link.get_attribute("href") or "")
                 if m:
                     return f"{GROUP_URL}/posts/{m.group(1)}/"
+        if CFG["check_pending"]:
+            return ""      # the same "Model: X" line may be on an older post — don't guess
         hrefs = art.evaluate("a => Array.from(a.querySelectorAll('a[href]')).map(l => l.href)")
         for h in hrefs:
             m = POST_ID_RE.search(h)
@@ -558,7 +653,8 @@ def post_to_group(page, caption, image_path, no_submit=False):
                     net_hits.append(txt)
         except Exception:
             pass
-    if any(w in body for w in PENDING_WORDS):
+    pending = is_pending(page, caption) if CFG["check_pending"] else None
+    if pending or (pending is None and any(w in body for w in PENDING_WORDS)):
         return {"success": True, "url": "PENDING", "error": ""}
     return {"success": True, "url": find_post_url(page, caption, net_hits) or "POSTED", "error": ""}
 
@@ -572,7 +668,7 @@ def do_post(row, no_submit=False):
             ctx, page = open_browser(pw)
             try:
                 img = get_image(page, row)
-                return post_to_group(page, film_caption(row), img, no_submit=no_submit)
+                return post_to_group(page, group_caption(row), img, no_submit=no_submit)
             finally:
                 u.close_context_gracefully(ctx)
     except Exception as e:
@@ -588,13 +684,13 @@ def do_post(row, no_submit=False):
 def record(st, row, res, manual=False):
     uid = row["upload_id"]
     if res["success"]:
-        u.save_row_update(u.DEFAULT_CSV, uid, {"url_fb_group": res["url"]})
+        u.save_row_update(u.DEFAULT_CSV, uid, {CFG["link"]: res["url"]})
         st["last_post"] = now_utc().isoformat(timespec="seconds")
         st["attempts"].pop(uid, None)
         log(uid, "posted", res["url"])
         what = {"PENDING": "posted — waiting for admin approval",
                 "POSTED": "posted (couldn't read the post link)"}.get(res["url"], "posted")
-        lines = [f"✅ FB film group ({GROUP_NAME}): {row_label(row)} {what}."]
+        lines = [f"✅ {CFG['label']} ({GROUP_NAME}): {row_label(row)} {what}."]
         if res["url"].startswith("http"):
             lines.append(res["url"])
         waiting = [r for r in candidates(u.load_queue(u.DEFAULT_CSV), st) if r["upload_id"] != uid]
@@ -605,10 +701,10 @@ def record(st, row, res, manual=False):
         n = st["attempts"].get(uid, 0) + 1
         st["attempts"][uid] = n
         log(uid, "FAILED", f"{n}/{MAX_ATTEMPTS} {res['error']}")
-        msg = f"❌ FB film group: {row_label(row)} failed — {res['error']}"
+        msg = f"❌ {CFG['label']}: {row_label(row)} failed — {res['error']}"
         if not manual and n >= MAX_ATTEMPTS:
             st["gave_up"].append(uid)
-            msg += f"\nGave up after {n} tries; untick/re-tick won't help — ask Claude to look (logs/fbgroup.log)."
+            msg += f"\nGave up after {n} tries; untick/re-tick won't help — ask Claude to look (logs/{LOG_FILE.name})."
         elif not manual:
             msg += "\nWill try again at the next evening slot."
         notify(msg)
@@ -617,12 +713,15 @@ def record(st, row, res, manual=False):
 # ── commands ───────────────────────────────────────────────────
 def cmd_plan(st):
     if KILL_FILE.exists():
-        log("-", "off", "FBG_OFF present — not planning")
+        log("-", "off", f"{KILL_FILE.name} present — not planning")
         return
     rows = u.load_queue(u.DEFAULT_CSV)
     warn_ineligible(rows, st)
     todo = candidates(rows, st)
     if not todo or pending_job(st):
+        return
+    if other_group_tonight():
+        log(todo[0]["upload_id"], "waiting", "the film group has this evening")
         return
     start, end = window_today()
     earliest = max(start, next_allowed(st), now_utc() + timedelta(minutes=5))
@@ -632,20 +731,23 @@ def cmd_plan(st):
     when = earliest + timedelta(seconds=random.randint(0, int((end - earliest).total_seconds())))
     at = schedule_at(st, when)
     if at:
-        notify(f"📅 FB film group: {row_label(todo[0])} will be posted to {GROUP_NAME} at {fmt_local(at)}."
+        notify(f"📅 {CFG['label']}: {row_label(todo[0])} will be posted to {GROUP_NAME} at {fmt_local(at)}."
                + (f" ({len(todo) - 1} more waiting.)" if len(todo) > 1 else ""))
 
 
 def cmd_run(st):
     st["scheduled"] = None
     if KILL_FILE.exists():
-        log("-", "off", "FBG_OFF present — not posting")
+        log("-", "off", f"{KILL_FILE.name} present — not posting")
         return
     todo = candidates(u.load_queue(u.DEFAULT_CSV), st)
     if not todo:
         return
     if next_allowed(st) > now_utc() + timedelta(minutes=10):
         log(todo[0]["upload_id"], "too soon", f"next allowed {fmt_local(next_allowed(st))}")
+        return
+    if other_group_tonight():
+        log(todo[0]["upload_id"], "waiting", "the film group has this evening")
         return
     row = todo[0]
     if lock_busy():
@@ -663,7 +765,8 @@ def cmd_run(st):
 
 def cmd_status(st):
     rows = u.load_queue(u.DEFAULT_CSV)
-    print(f"Off switch: {'ON (FBG_OFF)' if KILL_FILE.exists() else 'off'}")
+    print(f"Group:      {GROUP_NAME}")
+    print(f"Off switch: {f'ON ({KILL_FILE.name})' if KILL_FILE.exists() else 'off'}")
     print(f"Last post:  {fmt_local(datetime.fromisoformat(st['last_post'])) if st['last_post'] else 'never'}")
     print(f"Next allowed: {fmt_local(next_allowed(st))}")
     job = pending_job(st)
@@ -673,7 +776,7 @@ def cmd_status(st):
         state = ("READY" if r in candidates(rows, st) else
                  f"BLOCKED: {why}" if why else
                  "gave up" if r["upload_id"] in st["gave_up"] else "waiting for its main upload")
-        print(f"  {r['upload_id']}  {state}  | {film_caption(r).replace(chr(10), ' / ')}")
+        print(f"  {r['upload_id']}  {state}  | {group_caption(r).replace(chr(10), ' / ')}")
     if not ticked(rows):
         print("  (no rows ticked for the group)")
 
@@ -689,10 +792,12 @@ def find_row(uid):
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Post ticked film photos to the FB film group")
+    ap = argparse.ArgumentParser(description="Post ticked photos to a Facebook group")
+    ap.add_argument("--group", choices=list(GROUPS), default="film")
     ap.add_argument("cmd", choices=["plan", "run", "status", "test", "post"])
     ap.add_argument("--row", default="")
     a = ap.parse_args()
+    select_group(a.group)
     st = load_state()
     try:
         if a.cmd == "plan":

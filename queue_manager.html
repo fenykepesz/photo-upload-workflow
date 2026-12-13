@@ -1327,6 +1327,10 @@
             <div class="dp-label">FB film group</div>
             <div class="dp-value"><a class="dp-link" id="dp-fbgroup" href="#" target="_blank">View in group ↗</a></div>
           </div>
+          <div class="dp-field" id="dp-fbportraitwrap" style="display:none">
+            <div class="dp-label">FB portrait group</div>
+            <div class="dp-value"><a class="dp-link" id="dp-fbportrait" href="#" target="_blank">View in group ↗</a></div>
+          </div>
           <div class="dp-field" id="dp-vkwrap" style="display:none">
             <div class="dp-label">VK URL</div>
             <div class="dp-value"><a class="dp-link" id="dp-vk" href="#" target="_blank">View on VK ↗</a></div>
@@ -1541,7 +1545,12 @@
           </div>
           <div class="fg form-full">
             <label>Mature Content</label>
-            <div class="chk-row"><input type="checkbox" id="m-nsfw-flag"><span>Mark as Mature / NSFW</span></div>
+            <div class="chk-row"><input type="checkbox" id="m-nsfw-flag" onchange="syncPortraitGroup()"><span>Mark as Mature / NSFW</span></div>
+          </div>
+          <div class="fg form-full">
+            <label>Facebook Portrait Group</label>
+            <div class="chk-row"><input type="checkbox" id="m-fb-portrait" style="width:auto"><span>Post to Art of Portrait Photography</span></div>
+            <div id="m-fb-portrait-note" style="color:var(--muted);font-size:11px;margin-top:2px"></div>
           </div>
 
           <div class="form-section">Platform Settings</div>
@@ -2001,7 +2010,8 @@
       'film_used', 'film_camera', 'film_lens', 'film_stock', 'film_developed_by', 'film_dev_contact',
       'serial_title',
       'url_youpic',
-      'fb_group', 'url_fb_group'];
+      'fb_group', 'url_fb_group',
+      'fb_group_portrait', 'url_fb_group_portrait'];
 
     // ── CSV ────────────────────────────────────────────────────────────────────────
     function parseCSV(txt) {
@@ -2257,6 +2267,23 @@
 
     // ── RENDER ─────────────────────────────────────────────────────────────────────
     function refresh() { applyFilters(); updateStats(); seedModelNames(); seedMuaNames(); seedStudioNames(); seedLocations(); seedTagPeople(); seedVkTagPeople(); seedFilmCameras(); seedFilmLenses(); seedFilmStocks(); seedFilmDevelopers(); seedDevContacts(); seedSerialTitles(); }
+    // Art of Portrait Photography: rule 1 bans nudes AND censored versions, so an NSFW
+    // photo can't go there at all (fbgroup_poster.py portrait_problem refuses it too).
+    function portraitGroupBlock() {
+      if (document.getElementById('m-nsfw-flag').checked || document.getElementById('m-safe').value.trim())
+        return 'Not for NSFW photos — the group allows no nudes or censored versions';
+      const cats = document.getElementById('m-cat-35p').value + ' ' + document.getElementById('m-cat-500px').value;
+      if (/nud|erotic|boudoir/i.test(cats)) return 'Not for the Nudes category — the group allows no nudes';
+      if (/landscape|nature|animal|wildlife|city|architect/i.test(cats)) return 'Portraits only — not for this category';
+      return '';
+    }
+    function syncPortraitGroup() {
+      const box = document.getElementById('m-fb-portrait'), why = portraitGroupBlock();
+      box.disabled = !!why;
+      if (why) box.checked = false;
+      document.getElementById('m-fb-portrait-note').textContent = why ||
+        'Film or digital · model name (plus camera, lens and film) · evening, at most once per 2 days, after the main upload';
+    }
     function toggleFilmFields() {
       const on = document.getElementById('m-film-used').checked;
       document.getElementById('film-camera-row').style.display = on ? '' : 'none';
@@ -2426,6 +2453,14 @@
           l.textContent = v === 'PENDING' ? '⏳ Posted — waiting for admin approval' : '✓ Posted (no link)'; }
         else if (r.fb_group === 'TRUE') { w.style.display = ''; l.removeAttribute('href'); l.textContent = '… Waiting for its evening slot'; }
         else { w.style.display = 'none'; }
+      }
+      {
+        const w = document.getElementById('dp-fbportraitwrap'), l = document.getElementById('dp-fbportrait');
+        const v = (r.url_fb_group_portrait || '').trim();
+        w.style.display = (v || r.fb_group_portrait === 'TRUE') ? '' : 'none';
+        if (v && isUrl(v)) { l.href = v; l.textContent = 'View in group ↗'; }
+        else { l.removeAttribute('href');
+          l.textContent = v === 'PENDING' ? '⏳ Posted — waiting for admin approval' : v ? '✓ Posted (no link)' : '… Waiting for its evening slot'; }
       }
 
       const errs = document.getElementById('dp-errsec');
@@ -2607,6 +2642,7 @@
       document.getElementById('m-nsfw-flag').checked = false;
       document.getElementById('m-film-used').checked = false;
       document.getElementById('m-fb-group').checked = false;
+      document.getElementById('m-fb-portrait').checked = false;
       document.getElementById('m-film-camera').value = '';
       document.getElementById('m-film-lens').value = '';
       document.getElementById('m-film-stock').value = '';
@@ -2616,6 +2652,7 @@
       document.getElementById('m-status').value = 'Approved';
       document.getElementById('m-cat-500px').value = '';
       document.getElementById('m-cat-35p').value = '';
+      syncPortraitGroup();
       document.getElementById('m-fb-feeling').value = 'happy';
       document.getElementById('m-fb-tag-people').value = '';
       document.getElementById('m-vk-tag-people').value = '';
@@ -2669,6 +2706,7 @@
       document.getElementById('m-nsfw-flag').checked = r.da_nsfw_flag === 'TRUE';
       document.getElementById('m-film-used').checked = r.film_used === 'TRUE';
       document.getElementById('m-fb-group').checked = r.fb_group === 'TRUE';
+      document.getElementById('m-fb-portrait').checked = r.fb_group_portrait === 'TRUE';
       document.getElementById('m-film-camera').value = r.film_camera || '';
       document.getElementById('m-film-lens').value = r.film_lens || '';
       document.getElementById('m-film-stock').value = r.film_stock || '';
@@ -2677,6 +2715,7 @@
       toggleFilmFields();
       document.getElementById('m-cat-500px').value = r.category_500px || '';
       document.getElementById('m-cat-35p').value = r.category_35p || '';
+      syncPortraitGroup();
       document.getElementById('m-status').value = r.status || 'Pending';
       document.getElementById('m-notes').value = r.notes || '';
       document.getElementById('m-model-name').value = r.model_name || '';
@@ -2776,6 +2815,8 @@
         toast('FB film group: an NSFW photo needs a Safe URL (the safe image is what gets posted)', 'error'); return;
       }
 
+      syncPortraitGroup();   // unticks the portrait group if the photo can't go there
+
       // Apply lookups now in case onchange never fired (e.g. user scrolled without tabbing away)
       applyModelLookup(document.getElementById('m-model-name').value.trim());
       applyMuaLookup(document.getElementById('m-mua-name').value.trim());
@@ -2817,6 +2858,8 @@
         film_dev_contact: document.getElementById('m-film-dev-contact').value.trim(),
         fb_group: (document.getElementById('m-film-used').checked && document.getElementById('m-fb-group').checked) ? 'TRUE' : 'FALSE',
         url_fb_group: existing?.url_fb_group || '',
+        fb_group_portrait: document.getElementById('m-fb-portrait').checked ? 'TRUE' : 'FALSE',
+        url_fb_group_portrait: existing?.url_fb_group_portrait || '',
         serial_title: document.getElementById('m-serial-title').value.trim(),
         da_gallery: Array.from(document.querySelectorAll('#m-da-gallery-list input:checked')).map(c => c.value).join(',') || 'Featured',
         da_groups: Array.from(document.querySelectorAll('#m-da-groups-list input:checked')).map(c => {
@@ -2885,7 +2928,9 @@
       if (this.value.trim()) {
         document.getElementById('m-nsfw-flag').checked = true;
       }
+      syncPortraitGroup();
     });
+    ['m-cat-35p', 'm-cat-500px'].forEach(id => document.getElementById(id).addEventListener('change', syncPortraitGroup));
     function needsModelName() {
       const cat500 = document.getElementById('m-cat-500px').value;
       const cat35 = document.getElementById('m-cat-35p').value;
