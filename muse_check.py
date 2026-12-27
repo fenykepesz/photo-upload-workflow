@@ -211,7 +211,7 @@ def main():
     if a.row and not rows:
         sys.exit(f"{a.row}: no such row")
     if not rows:
-        log(f"no photo was scheduled for {day}")
+        log(f"nothing for Muse was scheduled for {day}")
         return
     ig = json.loads(u.DEFAULT_CONFIG.read_text(encoding="utf-8")).get("accounts", {}).get("instagram", {})
     results = check(rows, ig)
