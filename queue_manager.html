@@ -2231,13 +2231,17 @@
     // way to the server but hasn't landed yet.
     let _savingInFlight = false;
 
-    async function saveCSV() {
+    // Platforms Muse posts itself (config.json "muse"); our script ignores them.
+    function musePlatforms() { return configData?.muse?.platforms || []; }
+    // clearRow: the one row whose links this save removes on purpose. The server
+    // puts back links that any other save would blank (an old copy of the queue).
+    async function saveCSV(clearRow = '') {
       const csv = toCSV(rows);
       cacheCSV(csv, localStorage.getItem('csv_filename') || 'upload_queue.csv');
       if (_loadedFromServer) {
         _savingInFlight = true;
         try {
-          const res = await fetch('/save-csv', { method: 'POST', headers: { 'Content-Type': 'text/plain' }, body: csv });
+          const res = await fetch('/save-csv', { method: 'POST', headers: { 'Content-Type': 'text/plain', ...(clearRow ? { 'X-Clear-Links': clearRow } : {}) }, body: csv });
           if (res.ok) { onSaveOk(); return true; }
           else { onSaveFail('server returned ' + res.status); return false; }
         } catch (e) { onSaveFail(e.message); return false; }
@@ -2581,18 +2585,22 @@
     async function resetById(id) {
       const r = rows.find(x => x.upload_id === id);
       if (!r) return;
-      const urls = ['da_deviation_url','url_500px','url_35p','url_youpic','url_vk','url_x','url_bsky','url_fb','url_ig']
-        .filter(k => r[k]);
+      // Muse's links stay: our script won't post those again, and an empty link
+      // would tell Muse to post the photo a second time.
+      const kept = musePlatforms().map(p => 'url_' + p.toLowerCase());
+      const clearable = ['da_deviation_url','url_500px','url_35p','url_youpic','url_vk','url_x','url_bsky','url_fb','url_ig']
+        .filter(k => !kept.includes(k));
+      const urls = clearable.filter(k => r[k]);
       const msg = urls.length
         ? `Reset ${id} for re-upload?\n\nThis will clear ${urls.length} upload URL(s):\n${urls.map(k => '  ' + k + ': ' + r[k]).join('\n')}\n\nStatus will be set back to Approved.`
         : `Reset ${id} for re-upload?\n\nNo upload URLs found — status will be set back to Approved.`;
       if (!confirm(msg)) return;
-      for (const k of ['da_deviation_url','url_500px','url_35p','url_youpic','url_vk','url_x','url_bsky','url_fb','url_ig','upload_timestamp','error_log']) {
+      for (const k of [...clearable, 'upload_timestamp', 'error_log']) {
         r[k] = '';
       }
       r.status = 'Approved';
       selectRow(id); refresh();
-      if (await saveCSV()) toast(`Reset ${id} — ready for re-upload`, 'success');
+      if (await saveCSV(id)) toast(`Reset ${id} — ready for re-upload`, 'success');
     }
 
     async function retryFailed(id) {
@@ -2603,7 +2611,7 @@
       }
       const platMap = { DA:'da_deviation_url', '500PX':'url_500px', '35P':'url_35p', YOUPIC:'url_youpic',
         VK:'url_vk', X:'url_x', BSKY:'url_bsky', IG:'url_ig', FB:'url_fb' };
-      const selected = (r.platforms || '').split(',').map(p => p.trim()).filter(Boolean);
+      const selected = (r.platforms || '').split(',').map(p => p.trim()).filter(p => p && !musePlatforms().includes(p));
       const willRetry = [], alreadyDone = [];
       for (const p of selected) {
         const f = platMap[p];
@@ -3495,6 +3503,11 @@ Return ONLY valid JSON, no markdown fences:
 
     function sApplyConfig() {
       if (!configData) return;
+      for (const [p, id] of [['IG', 'p-ig'], ['FB', 'p-fb']]) {
+        const lab = document.getElementById(id).parentElement;
+        lab.querySelector('.via-muse')?.remove();
+        if (musePlatforms().includes(p)) lab.insertAdjacentHTML('beforeend', '<span class="via-muse" style="opacity:.6"> · by Muse</span>');
+      }
       const sl = configData.social_links || {};
       const ac = configData.accounts || {};
       document.getElementById('s-sl-web').value = sl.web || '';

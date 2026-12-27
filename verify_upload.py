@@ -306,7 +306,7 @@ def select_rows(rows, args):
 def platforms_to_check(row, only):
     """Only platforms upload.py reported as uploaded — a platform it already
     marked failed has been reported once and isn't this script's job."""
-    wanted = {p.strip().upper() for p in row.get("platforms", "").split(",")}
+    wanted = {p.strip().upper() for p in row.get("platforms", "").split(",")} - u.muse_platforms()
     out, skipped = [], []
     for p in ORDER:
         if p not in wanted or (only and p not in only):
@@ -402,6 +402,7 @@ def main():
         print(f"Waiting {args.delay}s before checking...")
         time.sleep(args.delay)
 
+    u.muse_config(args.config)
     all_rows = u.load_queue(args.csv)
     accounts = u.load_config(args.config).get("accounts", {})
     rows = select_rows(all_rows, args)

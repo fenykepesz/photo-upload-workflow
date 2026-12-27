@@ -31,6 +31,8 @@ Scheduling (Hermes, like upload_planner.py):
     the last group post is >= 48h old by the evening, it creates ONE one-off
     job at a random time in WINDOW (Israel time) and posts a Telegram note.
   - the one-off runs `run`, which re-checks everything and posts one row.
+Since 2026-12-27 Muse posts to both groups; this script only finishes the
+rows before config.json "muse" → "fb_groups_from".
 Kill switch: create the file FBG_OFF in this folder.
 History: logs/fbgroup.log   State: logs/fbgroup_state.json
 
@@ -216,8 +218,20 @@ def portrait_problem(row):
     return None
 
 
+def id_key(uid):
+    return tuple(int(n) for n in re.findall(r"\d+", uid or ""))
+
+
+def is_muses(row):
+    """Since 2026-12-27 Muse posts to both groups, starting with the row in
+    config.json "muse" → "fb_groups_from". Older rows are still ours."""
+    first = u.muse_config().get("fb_groups_from")
+    return bool(first) and id_key(row["upload_id"]) >= id_key(first)
+
+
 def ticked(rows):
-    return [r for r in rows if is_true(r.get(CFG["tick"])) and not (r.get(CFG["link"]) or "").strip()]
+    return [r for r in rows if is_true(r.get(CFG["tick"])) and not (r.get(CFG["link"]) or "").strip()
+            and not is_muses(r)]
 
 
 def other_group_tonight():
@@ -779,12 +793,16 @@ def cmd_status(st):
         print(f"  {r['upload_id']}  {state}  | {group_caption(r).replace(chr(10), ' / ')}")
     if not ticked(rows):
         print("  (no rows ticked for the group)")
+    if u.muse_config().get("fb_groups_from"):
+        print(f"  Muse posts rows from {u.muse_config()['fb_groups_from']} on")
 
 
 def find_row(uid):
     r = next((x for x in u.load_queue(u.DEFAULT_CSV) if x["upload_id"] == uid), None)
     if not r:
         sys.exit(f"{uid}: no such row")
+    if is_muses(r):
+        sys.exit(f"{uid}: refusing — Muse posts this row to the groups")
     why = problem(r)
     if why:
         sys.exit(f"{uid}: refusing — {why}")

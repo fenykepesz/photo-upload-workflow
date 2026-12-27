@@ -873,6 +873,8 @@ def cmd_apply(args):
 def do_retry(inc, steps, log="retry.log"):
     res = inc.get("result", {})
     p, row = inc["platform"], inc["row"]
+    if p in u.muse_platforms():
+        return f"Not retried — Muse posts {NAME.get(p, p)} now, a retry here could post it twice."
     if inc["status"] == "applied" and inc.get("files") is not None:
         if res.get("post_exists") is True:
             return f"Not retried — the post is already live on {NAME.get(p)}."

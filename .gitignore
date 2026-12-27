@@ -70,6 +70,10 @@ restart_vnc.sh
 # repo instead.
 queue_server.py
 
+# Off switches for the FB group poster (created by hand on the VPS)
+FBG_OFF
+FBG_PORTRAIT_OFF
+
 # AI model + prompt shared by all browsers (written by queue_server.py)
 ai_settings.json
 

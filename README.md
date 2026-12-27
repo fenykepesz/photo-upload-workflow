@@ -241,6 +241,19 @@ python upload.py --csv path/to/queue.csv --config path/to/config.json
 - **NSFW handling:** If a content warning dialog appears automatically, Bluesky's **Nudity** label is selected
 - Uses the browser compose flow: no API keys or app passwords needed
 
+### Platforms posted by another tool
+
+If another tool (here: Meta's Muse agent) posts Instagram and Facebook, list them in `config.json`:
+
+```json
+"muse": { "platforms": ["IG", "FB"], "fb_groups_from": "PH-2026-292" }
+```
+
+- The platforms stay ticked in the queue, but every script here ignores them: uploads, login checks, retries, verification and the Telegram summary. The row counts as `Uploaded` without them.
+- The safe image of NSFW rows is still saved to `image_cache/<id>_safe.jpg`.
+- `fbgroup_poster.py` leaves rows from `fb_groups_from` on to the other tool.
+- Remove the block to take the platforms back.
+
 ### Facebook
 
 - Posts a photo with **model credit + caption + film info** to the user's **personal timeline** (no social links)

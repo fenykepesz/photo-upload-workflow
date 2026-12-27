@@ -358,7 +358,7 @@ def send_run_summary(row, platforms, ok_map, vk_groups_result, log_path, run_sta
 
     # ── Compose message ───────────────────────────────────────────────────────
     if not any_failed and deferred:
-        why = {"YOUPIC": "catch-up, 24h limit"}
+        why = {"YOUPIC": "catch-up"}
         header = (f"✅ Done. {n_ok}/{n_total} platforms in {duration} — deferred: "
                   + ", ".join(f"{PLATFORM_NAMES.get(k, k)} ({'logged out' if k in _logged_out else why.get(k, 'later')})"
                               for k in deferred) + ".")
@@ -376,6 +376,10 @@ def send_run_summary(row, platforms, ok_map, vk_groups_result, log_path, run_sta
     da_url = row.get("da_deviation_url", "").strip()
     if da_url:
         meta.append(f"🔗 {da_url}")
+    muse = sorted(ticked_muse_platforms(row))
+    if muse:
+        meta.append("\n📱 Muse: " + ", ".join(
+            f"{PLATFORM_NAMES.get(p, p)} {'posted' if row.get('url_' + p.lower(), '').strip() else 'to come'}" for p in muse))
 
     msg = (
         f"{header}\n"
@@ -675,11 +679,50 @@ def save_row_update(csv_path, upload_id, updates):
             lock_fh.close()
 
 
+# ── Platforms posted by Muse ──────────────────────────────────
+# 2026-12-27 (Erik): Meta's Muse agent posts Instagram and Facebook itself and
+# writes the links back to the queue. config.json holds the switch:
+#   "muse": {"platforms": ["IG", "FB"], "fb_groups_from": "PH-2026-292"}
+# Platforms listed there stay ticked in the queue but are ignored by every
+# script here. Remove the "muse" block to take them back.
+_muse_cfg = None
+
+
+def muse_config(path=None):
+    """The "muse" block of config.json ({} if there is none). A config that
+    exists but can't be read raises: carrying on without the switch would
+    post Instagram/Facebook a second time."""
+    global _muse_cfg
+    if _muse_cfg is None or path is not None:
+        path = Path(path or DEFAULT_CONFIG)
+        if not path.exists():
+            _muse_cfg = {}
+            return _muse_cfg
+        for attempt in range(5):
+            try:
+                _muse_cfg = json.loads(path.read_text(encoding="utf-8")).get("muse") or {}
+                break
+            except ValueError:            # caught mid-save by the queue page
+                if attempt == 4:
+                    raise
+                time.sleep(1)
+    return _muse_cfg
+
+
+def muse_platforms():
+    return {str(p).strip().upper() for p in muse_config().get("platforms", [])}
+
+
+def ticked_muse_platforms(row):
+    """Muse's platforms that are ticked for this row."""
+    return {p.strip().upper() for p in row.get("platforms", "").split(",")} & muse_platforms()
+
+
 # ── Row filtering ─────────────────────────────────────────────
 def get_row_platforms(row):
-    """Return set of supported platforms for this row."""
+    """Return set of supported platforms for this row, without Muse's."""
     raw = [p.strip().upper() for p in row.get("platforms", "").split(",")]
-    return SUPPORTED_PLATFORMS & set(raw)
+    return (SUPPORTED_PLATFORMS & set(raw)) - muse_platforms()
 
 
 def _parse_scheduled(sched_date, sched_time=""):
@@ -803,7 +846,7 @@ def verify_login(page, platform):
                     body = page.inner_text("body", timeout=3000)
                 except Exception:
                     body = ""
-                if "Upload Media" in body or "Next Upload" in body:
+                if "Upload Media" in body or "Next Upload" in body or YOUPIC_PLAN_CAP in body:
                     return True
                 page.wait_for_timeout(1000)
             return False
@@ -1947,6 +1990,7 @@ YOUPIC_CATEGORY_MAP_500PX = {
     "city & street": "Street", "street": "Street", "travel": "Travel", "fashion": "Fashion",
 }
 YOUPIC_TAG_LIMIT = 15
+YOUPIC_PLAN_CAP = "Unlock more uploads"   # organizer text when the plan's uploads are used up
 
 
 def youpic_dismiss_popups(page):
@@ -2012,7 +2056,7 @@ def youpic_schedule_catchup(wait_secs, row_id="", handoff=False):
                         "--schedule-in", str(int(wait_secs) + 120)] + (["--row", row_id] if row_id else [])
                        + (["--handoff"] if handoff else []),
                        cwd=SCRIPT_DIR, timeout=90, capture_output=True)
-        print("  YouPic catch-up scheduled for when the 24h slot frees up")
+        print("  YouPic catch-up scheduled")
     except Exception as e:
         print(f"  WARNING: could not schedule YouPic catch-up: {e}")
 
@@ -2074,6 +2118,16 @@ def upload_to_youpic(page, row, desc_full, tags, image_path, no_submit=False, ha
         secs = youpic_countdown_secs(body)
         return {"success": False, "url_youpic": "", "deferred": True, "wait_secs": secs,
                 "error": f"Free-tier 24h upload cap active (next slot in {secs // 3600}h{secs % 3600 // 60:02d})"}
+
+    if YOUPIC_PLAN_CAP in body and "Upload Media" not in body:
+        return {"success": False, "url_youpic": "", "deferred": True, "wait_secs": 6 * 3600,
+                "error": "YouPic's upload limit for this plan is reached"}
+
+    # An earlier try can time out here and still have gone through — never
+    # post the same title twice (the organizer lists the newest posts).
+    if not no_submit and title and title.lower() in {ln.strip().lower() for ln in body.splitlines()}:
+        print("  YouPic: a post with this title is already there — not posting it again")
+        return {"success": True, "url_youpic": "UPLOADED", "error": "", "deferred": False}
 
     # ── Choose file ──────────────────────────────────────────
     print("  Uploading file...")
@@ -5868,6 +5922,7 @@ def main():
 
     # Load config
     config = load_config(args.config)
+    muse_config(args.config)
     _wt = config.get("wait_times", {})
     if _wt:
         WAIT_TIMES["500px"]    = int(_wt.get("500px",    WAIT_TIMES["500px"]    // 1000)) * 1000
@@ -6198,7 +6253,7 @@ def main():
                         # the start time is random, so youpic_catchup.py posts it
                         # when the slot is free.
                         youpic_deferred = True
-                        print("\n  YouPic: handed to the catch-up job (one upload per 24h)")
+                        print("\n  YouPic: handed to the catch-up job")
                         write_run_log("YOUPIC", "deferred (catch-up)", pid=get_chromium_pid())
                         errors.append("YouPic: deferred — posted by the catch-up job")
                         youpic_history(row["upload_id"], "handed to catch-up", "normal run — catch-up posts YouPic")
@@ -6453,6 +6508,18 @@ def main():
                         url_bsky = result_bsky.get("url_bsky", "")
                         if url_bsky and url_bsky not in ("NO_SUBMIT",):
                             save_row_update(args.csv, row["upload_id"], {"url_bsky": url_bsky})
+
+                # ── Safe copy for Muse and the FB group poster ────
+                # The IG/FB steps used to download it as a side effect.
+                if ticked_muse_platforms(row) and not args.platform \
+                        and row.get("da_nsfw_flag", "").strip().upper() == "TRUE":
+                    _safe = row.get("stash_url_safe", "").strip()
+                    if _safe and _safe != row.get("stash_url_nsfw", "").strip():
+                        try:
+                            if not download_stash_image(page, _safe, row["upload_id"] + "_safe"):
+                                print("  WARNING: could not save the safe copy for Muse")
+                        except Exception as e:
+                            print(f"  WARNING: could not save the safe copy for Muse: {e}")
 
                 # ── IG (between BSKY and FB) ──────────────────────
                 if "IG" in platforms:
@@ -7108,6 +7175,8 @@ def main():
                 }
                 if "YOUPIC" not in platforms:
                     _ok_map.pop("YOUPIC", None)
+                for _p in muse_platforms():
+                    _ok_map.pop(_p, None)
                 for _p in platforms_skipped:
                     _ok_map[_p] = "deferred"
                 _vk_gr = result_vk.get("vk_groups_result","") if "result_vk" in locals() and result_vk else ""
@@ -7142,6 +7211,8 @@ def main():
                 }
                 if "YOUPIC" not in platforms:
                     _ok_map_c.pop("YOUPIC", None)
+                for _p in muse_platforms():
+                    _ok_map_c.pop(_p, None)
                 for _p in locals().get("platforms_skipped", ()):
                     _ok_map_c[_p] = "deferred"
                 _vk_gr_c = result_vk.get("vk_groups_result","") if "result_vk" in locals() and result_vk else ""
