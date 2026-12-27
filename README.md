@@ -252,6 +252,7 @@ If another tool (here: Meta's Muse agent) posts Instagram and Facebook, list the
 - The platforms stay ticked in the queue, but every script here ignores them: uploads, login checks, retries, verification and the Telegram summary. The row counts as `Uploaded` without them.
 - The safe image of NSFW rows is still saved to `image_cache/<id>_safe.jpg`.
 - `fbgroup_poster.py` leaves rows from `fb_groups_from` on to the other tool.
+- `muse_check.py` (run once a day, late morning) checks yesterday's photo: that the other tool saved its Instagram and Facebook links and that both posts are live. Read-only; it sends a Telegram message only if something is missing or couldn't be checked.
 - Remove the block to take the platforms back.
 
 ### Facebook
