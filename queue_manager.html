@@ -4712,12 +4712,38 @@ Return ONLY valid JSON, no markdown fences:
       });
     }
 
-    function readFileAsBase64(file) {
+    // DeviantArt blurs the public preview of files marked mature ("blur_" in the
+    // address). The VPS then looks up the sharp picture with its own login.
+    async function getSharpPhoto(stashUrl, previewUrl) {
+      const file = (previewUrl.match(/\/(d[0-9a-z]+)-[0-9a-f-]+\.\w+\//) || [])[1] || '';
+      const res = await fetch('/ai/stash-photo', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+                                                   body: JSON.stringify({ stash_url: stashUrl, file }) });
+      const d = await res.json().catch(() => ({}));
+      if (!res.ok || !d.url) throw new Error(d.error?.message || 'the VPS could not get the photo');
+      return d.url;
+    }
+
+    // Shrunk to the size the AI works with; originals can exceed its upload limit.
+    async function readPhotoForAi(file) {
+      const bmp = await createImageBitmap(file).catch(() => { throw new Error('Could not read file'); });
+      const k = Math.min(1, 1568 / Math.max(bmp.width, bmp.height));
+      const c = Object.assign(document.createElement('canvas'), { width: Math.round(bmp.width * k), height: Math.round(bmp.height * k) });
+      c.getContext('2d').drawImage(bmp, 0, 0, c.width, c.height);
+      return c.toDataURL('image/jpeg', 0.9).split(',')[1];
+    }
+
+    // A button, not an automatic file dialog: browsers block a dialog that opens
+    // more than a few seconds after the click.
+    function askForPhotoFile(container, reason) {
       return new Promise((resolve, reject) => {
-        const r = new FileReader();
-        r.onload = () => resolve(r.result.split(',')[1]);
-        r.onerror = () => reject(new Error('Could not read file'));
-        r.readAsDataURL(file);
+        container.innerHTML = `<div class="ai-loading-msg">${h(reason)}. Choose the photo from this device instead:
+          <div class="ai-actions"><button type="button" class="btn btn-primary btn-sm">Choose photo</button>
+          <button type="button" class="btn btn-ghost btn-sm">Cancel</button></div></div>`;
+        const [choose, cancel] = container.querySelectorAll('button');
+        const inp = Object.assign(document.createElement('input'), { type: 'file', accept: 'image/*' });
+        inp.onchange = () => { if (inp.files[0]) resolve(inp.files[0]); };
+        choose.onclick = () => inp.click();
+        cancel.onclick = () => reject(new Error('no photo chosen'));
       });
     }
 
@@ -4797,26 +4823,24 @@ Return ONLY valid JSON, no markdown fences:
       document.getElementById('ai-generate-btn').disabled = true;
 
       try {
+        const loading = msg => { container.innerHTML = `<div class="ai-loading-msg"><span class="ai-spinner"></span>${msg}</div>`; };
         let imageSource;
         try {
-          const thumbUrl = await getOembedThumbnail(stashUrl);
-          imageSource = { type: 'url', url: thumbUrl };
-        } catch {
-          // oEmbed failed — ask user for local file
-          const file = await new Promise((resolve, reject) => {
-            const inp = Object.assign(document.createElement('input'), { type: 'file', accept: 'image/*' });
-            inp.onchange = () => inp.files[0] ? resolve(inp.files[0]) : reject(new Error('No file selected'));
-            inp.addEventListener('cancel', () => reject(new Error('File picker cancelled')));
-            container.innerHTML = '<div class="ai-loading-msg">Could not load Sta.sh preview. Select the image file:</div>';
-            inp.click();
-          });
-          const b64 = await readFileAsBase64(file);
-          const mime = file.type || 'image/jpeg';
-          imageSource = { type: 'base64', media_type: mime, data: b64 };
-          container.innerHTML = '<div class="ai-loading-msg"><span class="ai-spinner"></span>Analyzing photo with Claude Vision...</div>';
+          let photoUrl = await getOembedThumbnail(stashUrl).catch(() => { throw new Error('Could not load the Sta.sh preview'); });
+          if (photoUrl.includes('blur_')) {
+            loading('Marked mature on DeviantArt, so its preview is blurred. Getting the real photo through the VPS...');
+            photoUrl = await getSharpPhoto(stashUrl, photoUrl).catch(e => { throw new Error('Could not get the real photo: ' + e.message); });
+          }
+          imageSource = { type: 'url', url: photoUrl };
+        } catch (e) {
+          const file = await askForPhotoFile(container, e.message);
+          imageSource = { type: 'base64', media_type: 'image/jpeg', data: await readPhotoForAi(file) };
         }
+        loading('Analyzing photo with Claude Vision...');
 
-        aiData = await callClaudeVision(imageSource);
+        const result = await callClaudeVision(imageSource);
+        if (document.getElementById('m-nsfw').value.trim() !== stashUrl) { closeAiPanel(); return; }   // another entry is open by now
+        aiData = result;
         aiSelTitle = 0;
         aiSelCaption = 0;
         showAiResults(aiData);
