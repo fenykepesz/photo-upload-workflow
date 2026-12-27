@@ -70,6 +70,10 @@ restart_vnc.sh
 # repo instead.
 queue_server.py
 
+# Strategy page and message board shared with Muse (private, VPS only)
+muse/
+muse_note.py
+
 # Off switches for the FB group poster (created by hand on the VPS)
 FBG_OFF
 FBG_PORTRAIT_OFF
