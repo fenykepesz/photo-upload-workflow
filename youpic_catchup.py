@@ -2,13 +2,15 @@
 """
 YouPic catch-up: upload YouPic for rows whose main run left it undone.
 
-Normal runs never post YouPic themselves; they hand it to this script. Since
-2026-12-27 the account is on the Access plan ("3 uploads per day" in YouPic's
-own app), so each day gets the new photo plus ONE older photo that was missed
-while uploads were blocked (Erik: close the gap without flooding followers).
+Since 2027-01-02 normal runs post the day's new photo to YouPic themselves
+(Erik; the account is on the Access plan, "3 uploads per day" in YouPic's own
+app). This script posts what a run left undone, plus ONE older photo a day that
+was missed while uploads were blocked (Erik: close the gap without flooding
+followers).
 
-- New photo: upload.py calls `--schedule-in N --handoff`, which creates one
-  Hermes one-off job HANDOFF_DELAY_MIN after the run.
+- New photo left undone (a second row in the same run, or the plan's limit):
+  upload.py calls `--schedule-in N [--handoff]`, which creates one Hermes
+  one-off job.
 - Older photo: the daily Hermes job (09:20 UTC) runs this script and posts
   the oldest one waiting.
 - Never more than DAILY_LIMIT posts a day (Israel date), BACKLOG_PER_DAY of

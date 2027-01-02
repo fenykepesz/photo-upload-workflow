@@ -6247,27 +6247,18 @@ def main():
                     if already:
                         print(f"\n  YouPic: already uploaded ({already}) — skipping")
                         write_run_log("YOUPIC", "skipped", pid=get_chromium_pid())
-                    elif not (os.environ.get("YOUPIC_CATCHUP") or args.platform or args.no_submit):
-                        # Normal runs never upload YouPic themselves (2026-11-04,
-                        # Erik): the free account allows one upload per 24h and
-                        # the start time is random, so youpic_catchup.py posts it
-                        # when the slot is free.
+                    elif _youpic_attempted:
+                        # Since 2027-01-02 (Erik, Access plan) normal runs post
+                        # YouPic themselves again. One YouPic upload per run;
+                        # a second row in the same run goes to the catch-up,
+                        # which keeps the daily pacing (youpic_catchup.py).
                         youpic_deferred = True
-                        print("\n  YouPic: handed to the catch-up job")
+                        print("\n  YouPic: handed to the catch-up job (one YouPic upload per run)")
                         write_run_log("YOUPIC", "deferred (catch-up)", pid=get_chromium_pid())
                         errors.append("YouPic: deferred — posted by the catch-up job")
-                        youpic_history(row["upload_id"], "handed to catch-up", "normal run — catch-up posts YouPic")
-                        youpic_schedule_catchup(0, row["upload_id"], handoff=True)
-                    elif _youpic_attempted:
-                        # Free account: one upload per 24h — later rows in
-                        # the same run would only hit the cap.
-                        youpic_deferred = True
-                        print("\n  YouPic: deferred — already used this run's upload slot")
-                        write_run_log("YOUPIC", "deferred (24h cap)", pid=get_chromium_pid())
-                        errors.append("YouPic: deferred — free-tier 24h cap (one upload per run)")
-                        youpic_history(row["upload_id"], "deferred", "one YouPic upload per run — slot already used this run")
+                        youpic_history(row["upload_id"], "handed to catch-up", "one YouPic upload per run — slot already used this run")
                         if not args.no_submit:
-                            youpic_schedule_catchup(24 * 3600, row["upload_id"])
+                            youpic_schedule_catchup(0, row["upload_id"], handoff=True)
                     else:
                         print(f"\n  ── YouPic Upload ──")
                         t0_youpic = time.time()
