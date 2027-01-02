@@ -306,7 +306,7 @@ def select_rows(rows, args):
 def platforms_to_check(row, only):
     """Only platforms upload.py reported as uploaded — a platform it already
     marked failed has been reported once and isn't this script's job."""
-    wanted = {p.strip().upper() for p in row.get("platforms", "").split(",")} - u.muse_platforms()
+    wanted = {p.strip().upper() for p in row.get("platforms", "").split(",")} - u.ignored_platforms()
     out, skipped = [], []
     for p in ORDER:
         if p not in wanted or (only and p not in only):

@@ -376,6 +376,9 @@ def send_run_summary(row, platforms, ok_map, vk_groups_result, log_path, run_sta
     da_url = row.get("da_deviation_url", "").strip()
     if da_url:
         meta.append(f"🔗 {da_url}")
+    paused = sorted({p.strip().upper() for p in row.get("platforms", "").split(",")} & paused_platforms())
+    if paused:
+        meta.append("\n⏸ Paused: " + ", ".join(PLATFORM_NAMES.get(p, p) for p in paused))
     muse = sorted(ticked_muse_platforms(row))
     if muse:
         meta.append("\n📱 Muse: " + ", ".join(
@@ -713,6 +716,24 @@ def muse_platforms():
     return {str(p).strip().upper() for p in muse_config().get("platforms", [])}
 
 
+def paused_platforms():
+    """Platforms Erik paused in config.json ("paused_platforms": ["500PX"]).
+    2027-01-02: 500px restricted the account; nothing posts there until the
+    appeal is settled. Like Muse's platforms they stay ticked in the queue but
+    every script here ignores them. Remove the entry to resume."""
+    muse_config()                      # loads config.json (with its retries)
+    try:
+        cfg = json.loads(Path(DEFAULT_CONFIG).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        cfg = {}
+    return {str(p).strip().upper() for p in cfg.get("paused_platforms", [])}
+
+
+def ignored_platforms():
+    """Platforms no script here posts to: Muse's plus paused ones."""
+    return muse_platforms() | paused_platforms()
+
+
 def ticked_muse_platforms(row):
     """Muse's platforms that are ticked for this row."""
     return {p.strip().upper() for p in row.get("platforms", "").split(",")} & muse_platforms()
@@ -722,7 +743,7 @@ def ticked_muse_platforms(row):
 def get_row_platforms(row):
     """Return set of supported platforms for this row, without Muse's."""
     raw = [p.strip().upper() for p in row.get("platforms", "").split(",")]
-    return (SUPPORTED_PLATFORMS & set(raw)) - muse_platforms()
+    return (SUPPORTED_PLATFORMS & set(raw)) - ignored_platforms()
 
 
 def _parse_scheduled(sched_date, sched_time=""):
@@ -7166,7 +7187,7 @@ def main():
                 }
                 if "YOUPIC" not in platforms:
                     _ok_map.pop("YOUPIC", None)
-                for _p in muse_platforms():
+                for _p in ignored_platforms():
                     _ok_map.pop(_p, None)
                 for _p in platforms_skipped:
                     _ok_map[_p] = "deferred"
@@ -7202,7 +7223,7 @@ def main():
                 }
                 if "YOUPIC" not in platforms:
                     _ok_map_c.pop("YOUPIC", None)
-                for _p in muse_platforms():
+                for _p in ignored_platforms():
                     _ok_map_c.pop(_p, None)
                 for _p in locals().get("platforms_skipped", ()):
                     _ok_map_c[_p] = "deferred"
